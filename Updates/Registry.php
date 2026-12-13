@@ -5,6 +5,8 @@ namespace App\Vito\Plugins\Wrklst\VitoDockerOverview\Updates;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 
@@ -13,6 +15,11 @@ use Throwable;
  *
  * Only public images can be asked this way. Whatever goes wrong ends in a RegistryException with a sentence that
  * can be shown; the overview then says "unknown" and why.
+ *
+ * The digest is asked for with HEAD, which Docker Hub does not count against its limit on pulls. A registry
+ * that answers "too many requests" is left alone until the time it names, or for an hour: every further question
+ * to it fails at once, without a request, also in later checks. One that does not answer is not asked again in
+ * the same check. Nothing is ever retried.
  */
 class Registry
 {
@@ -22,6 +29,13 @@ class Registry
 
     /** @var array<string, string> */
     private array $tokens = [];
+
+    /**
+     * Hosts that did not answer during this check.
+     *
+     * @var array<string, true>
+     */
+    private array $unreachable = [];
 
     /**
      * The tags of a repository. For Docker Hub the most recently pushed ones, which is where newer versions are.
@@ -65,7 +79,7 @@ class Registry
         $query = array_filter(['page_size' => 100, 'ordering' => 'last_updated', 'name' => $hint === null ? null : ltrim($hint, '-_+')]);
 
         for ($page = 1; $page <= 3; $page++) {
-            $response = $this->send(fn (PendingRequest $request): Response => $request->get("https://hub.docker.com/v2/repositories/{$image->repository}/tags", [...$query, 'page' => $page]));
+            $response = $this->send('hub.docker.com', fn (PendingRequest $request): Response => $request->get("https://hub.docker.com/v2/repositories/{$image->repository}/tags", [...$query, 'page' => $page]));
             $this->check($response);
 
             foreach ((array) $response->json('results', []) as $result) {
@@ -116,10 +130,11 @@ class Registry
     private function ask(ImageReference $image, string $path, string $method, array $headers): Response
     {
         $url = "https://{$image->apiHost()}/v2/{$image->repository}/{$path}";
-        $response = $this->send(fn (PendingRequest $request): Response => $request->withHeaders($headers)->{$method}($url));
+        $host = $image->apiHost();
+        $response = $this->send($host, fn (PendingRequest $request): Response => $request->withHeaders($headers)->{$method}($url));
 
         if ($response->status() === 401 && ($token = $this->token($image, (string) $response->header('WWW-Authenticate'))) !== null) {
-            $response = $this->send(fn (PendingRequest $request): Response => $request->withHeaders($headers)->withToken($token)->{$method}($url));
+            $response = $this->send($host, fn (PendingRequest $request): Response => $request->withHeaders($headers)->withToken($token)->{$method}($url));
         }
 
         $this->check($response);
@@ -150,7 +165,7 @@ class Registry
         $key = $realm[1].'?'.http_build_query($query);
 
         if (! isset($this->tokens[$key])) {
-            $response = $this->send(fn (PendingRequest $request): Response => $request->get($realm[1], $query));
+            $response = $this->send($host, fn (PendingRequest $request): Response => $request->get($realm[1], $query));
             $this->check($response);
             $token = $response->json('token') ?? $response->json('access_token');
 
@@ -167,18 +182,87 @@ class Registry
     /**
      * @param  callable(PendingRequest): Response  $call
      */
-    private function send(callable $call): Response
+    private function send(string $host, callable $call): Response
     {
+        $this->leaveAlone($host);
+
         try {
-            return $call(Http::timeout(max(2, (int) config('docker-overview.registry_timeout', 10)))
+            $response = $call(Http::timeout(max(2, (int) config('docker-overview.registry_timeout', 10)))
                 ->connectTimeout(5)
                 ->withoutRedirecting()
                 ->withUserAgent('vito-docker-overview'));
         } catch (ConnectionException) {
-            throw new RegistryException('The registry could not be reached from Vito.');
+            $this->unreachable[$host] = true;
+
+            throw new RegistryException("The registry {$host} did not answer Vito in time.", RegistryException::UNREACHABLE);
         } catch (Throwable $exception) {
             throw new RegistryException('The registry could not be asked: '.mb_substr($exception->getMessage(), 0, 200));
         }
+
+        if ($response->status() === 429) {
+            self::backOff($host, self::waitFor($response));
+            $this->leaveAlone($host);
+        }
+
+        return $response;
+    }
+
+    /**
+     * Fail at once, without a request, for a registry that limited requests or did not answer.
+     */
+    private function leaveAlone(string $host): void
+    {
+        if (isset($this->unreachable[$host])) {
+            throw new RegistryException("The registry {$host} did not answer Vito in time.", RegistryException::UNREACHABLE);
+        }
+
+        $until = self::backedOffUntil($host);
+
+        if ($until !== null) {
+            throw new RegistryException("The registry {$host} limits requests. It is asked again after ".Carbon::createFromTimestamp($until)->format('H:i').' UTC.', RegistryException::RATE_LIMITED);
+        }
+    }
+
+    /**
+     * Leave a registry alone for a while. `$scope` tells Vito's own questions from those of a server, which
+     * comes from another address and has a limit of its own.
+     */
+    public static function backOff(string $host, int $seconds, string $scope = 'vito'): void
+    {
+        $seconds = max(300, min($seconds, 6 * 3600));
+
+        rescue(fn () => Cache::put("docker-overview:backoff:{$scope}:{$host}", now()->addSeconds($seconds)->getTimestamp(), $seconds), report: false);
+    }
+
+    public static function backedOffUntil(string $host, string $scope = 'vito'): ?int
+    {
+        $until = rescue(fn () => Cache::get("docker-overview:backoff:{$scope}:{$host}"), report: false);
+
+        return is_int($until) && $until > now()->getTimestamp() ? $until : null;
+    }
+
+    /**
+     * How long the registry asks to be left alone, in seconds: what it says, or an hour, which is the window
+     * Docker Hub counts in.
+     */
+    private static function waitFor(Response $response): int
+    {
+        $after = $response->header('Retry-After');
+
+        if (is_numeric($after)) {
+            return (int) $after;
+        }
+
+        foreach (['X-RateLimit-Reset', 'RateLimit-Reset'] as $header) {
+            $reset = $response->header($header);
+
+            if (is_numeric($reset)) {
+                // Either the moment as a timestamp, or the seconds until then.
+                return (int) $reset > 1_000_000_000 ? (int) $reset - now()->getTimestamp() : (int) $reset;
+            }
+        }
+
+        return 3600;
     }
 
     private function check(Response $response): void
@@ -187,22 +271,21 @@ class Registry
             return;
         }
 
-        throw new RegistryException(match ($response->status()) {
-            401, 403 => 'The registry wants a sign-in for this image, and Vito asks without one.',
-            404 => 'The registry does not know this image or tag.',
-            429 => 'The registry limits requests at the moment. The next check asks again.',
-            default => "The registry answered with status {$response->status()}.",
-        });
+        throw match ($response->status()) {
+            401, 403 => new RegistryException('The registry wants a sign-in for this image, and Vito asks without one.', RegistryException::DENIED),
+            404 => new RegistryException('The registry does not know this image or tag.', RegistryException::NOT_FOUND),
+            default => new RegistryException("The registry answered with status {$response->status()}."),
+        };
     }
 
     private function guard(ImageReference $image): void
     {
         if (! (bool) config('docker-overview.registry_lookups', true)) {
-            throw new RegistryException('Asking registries from Vito is switched off.');
+            throw new RegistryException('Asking registries from Vito is switched off.', RegistryException::NOT_ASKED);
         }
 
         if (! $image->isPublic()) {
-            throw new RegistryException("The registry {$image->registry} is not a public one, so Vito does not ask it.");
+            throw new RegistryException("The registry {$image->registry} is not a public one, so Vito does not ask it.", RegistryException::NOT_ASKED);
         }
     }
 }

@@ -10,22 +10,17 @@ use Throwable;
 /**
  * Asks a server which containers it has: one SSH session, a handful of Docker commands, nothing changed.
  *
- * Docker is asked for chosen fields only. The full answer of `docker inspect` holds the environment of every
- * container, and with it passwords; none of that leaves the server.
+ * Docker is asked for its plain `docker inspect` answer and the fields are picked here, each one optional: a
+ * container without a health check or an image without labels simply lacks that field. (Picking them on the
+ * server with a --format template fails for the whole object when one key is missing.)
+ *
+ * That answer holds the environment and the command line of every container, and with them passwords. They are
+ * read past: only the fields named in this class are taken, and only what is taken is ever stored. Nothing of a
+ * listing is written to the logs of the server.
  */
 class ServerInspector
 {
-    /** One line of JSON per container. */
-    public const string CONTAINER = '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Config.Image}},"ImageId":{{json .Image}},"Created":{{json .Created}},'
-        .'"Labels":{{json .Config.Labels}},"Status":{{json .State.Status}},"ExitCode":{{json .State.ExitCode}},"OOMKilled":{{json .State.OOMKilled}},'
-        .'"StartedAt":{{json .State.StartedAt}},"FinishedAt":{{json .State.FinishedAt}},"Health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},'
-        .'"RestartPolicy":{{json .HostConfig.RestartPolicy.Name}},"RestartCount":{{json .RestartCount}},"Ports":{{json .NetworkSettings.Ports}}}';
-
-    /** One line of JSON per image. */
-    public const string IMAGE = '{"Id":{{json .Id}},"RepoTags":{{json .RepoTags}},"RepoDigests":{{json .RepoDigests}},"Created":{{json .Created}},'
-        .'"Labels":{{if .Config}}{{json .Config.Labels}}{{else}}null{{end}},"Architecture":{{json .Architecture}},"Os":{{json .Os}}}';
-
-    /** The labels that are kept: where compose started a container from, and what the image says about itself. */
+    /** Where compose started a container from. Of all labels of a container only these are kept. */
     private const array LABELS = [
         'project' => 'com.docker.compose.project',
         'service' => 'com.docker.compose.service',
@@ -33,6 +28,12 @@ class ServerInspector
         'config_files' => 'com.docker.compose.project.config_files',
         'env_files' => 'com.docker.compose.project.environment_file',
     ];
+
+    /**
+     * What an image says about itself, in the labels the Open Container Initiative names for that. Of all labels
+     * of an image only these are kept: a label can hold anything, also a token someone put there.
+     */
+    private const array IMAGE_LABELS = ['version', 'title', 'description', 'source', 'url', 'documentation', 'revision', 'created', 'licenses', 'vendor', 'authors', 'ref.name', 'base.name'];
 
     public function inspect(Server $server): DockerServer
     {
@@ -59,26 +60,21 @@ class ServerInspector
     {
         $marker = Shell::MARKER;
         $locate = Shell::locateDocker();
-        $container = escapeshellarg(self::CONTAINER);
-        $image = escapeshellarg(self::IMAGE);
 
         return <<<BASH
         {$locate}
         echo "{$marker}via"; if [ "\$SUDO" = "1" ]; then echo sudo; else echo user; fi
-        echo "{$marker}version"; dk version --format '{{.Server.Version}}' 2>/dev/null || true
-        echo "{$marker}compose"; dk compose version --short 2>/dev/null || true
-        echo "{$marker}ps"; dk ps -a --no-trunc --format '{{json .}}' 2>/dev/null || true
+        ask version dk version --format '{{.Server.Version}}'
+        ask compose dk compose version --short
+        ask ps dk ps -a --no-trunc --format '{{json .}}'
         IDS=\$(dk ps -aq --no-trunc 2>/dev/null || true)
-        echo "{$marker}containers"
-        if [ -n "\$IDS" ]; then dk inspect --format {$container} \$IDS 2>/dev/null || true; fi
-        echo "{$marker}images"
         if [ -n "\$IDS" ]; then
+            ask containers dk inspect \$IDS
             IMAGES=\$(dk inspect --format '{{.Image}}' \$IDS 2>/dev/null | sort -u || true)
-            if [ -n "\$IMAGES" ]; then dk image inspect --format {$image} \$IMAGES 2>/dev/null || true; fi
+            if [ -n "\$IMAGES" ]; then ask images dk image inspect \$IMAGES; fi
         fi
-        echo "{$marker}stats"; dkt 30 stats --no-stream --no-trunc --format '{{json .}}' 2>/dev/null || true
-        echo "{$marker}df"; dkt 60 system df --format '{{json .}}' 2>/dev/null || true
-        echo
+        ask stats dkt 30 stats --no-stream --no-trunc --format '{{json .}}'
+        ask df dkt 60 system df --format '{{json .}}'
         echo "{$marker}end"
         BASH;
     }
@@ -92,25 +88,46 @@ class ServerInspector
     {
         $sections = Shell::sections($output);
 
-        $none = ['docker_version' => null, 'compose_version' => null, 'via' => null, 'containers' => [], 'images' => [], 'disk' => [], 'error' => null];
+        $none = ['docker_version' => null, 'compose_version' => null, 'via' => null, 'containers' => [], 'images' => [], 'disk' => [], 'warnings' => [], 'error' => null];
+        $failed = fn (string $error): array => [...$none, 'status' => DockerServer::FAILED, 'error' => mb_substr($error, 0, 1000)];
 
         if (array_key_exists('no_docker', $sections)) {
             return [...$none, 'status' => DockerServer::NO_DOCKER];
         }
 
         if (array_key_exists('no_access', $sections)) {
-            return [...$none, 'status' => DockerServer::FAILED, 'error' => 'Docker is installed, but it answers neither the SSH user nor sudo without a password. Is the daemon running, and may the user run "sudo -n docker"?'];
+            return $failed('Docker is installed, but it answers neither the SSH user nor sudo without a password. Is the daemon running, and may the user run "sudo -n docker"? '
+                .'What the server said: '.Shell::reason($sections['no_access']));
+        }
+
+        if (! array_key_exists('end', $sections)) {
+            return $failed('The listing could not be read: it was cut off before its end, after '.number_format(strlen($output)).' bytes.');
         }
 
         $version = trim($sections['version'] ?? '');
 
-        if (! array_key_exists('end', $sections) || preg_match('/^\d+(\.\d+)+/', $version) !== 1) {
-            return [...$none, 'status' => DockerServer::FAILED, 'error' => 'Docker did not report its version. The listing was cut off or the daemon stopped answering.'];
+        if (array_key_exists('error:version', $sections) || preg_match('/^\\d+(\\.\\d+)+/', $version) !== 1) {
+            return $failed('Docker could not be read: it did not report its version. '.Shell::reason($sections['error:version'] ?? $version));
+        }
+
+        // Without these there is no listing. What Docker said about a failure is shown, never half a list.
+        foreach (['ps' => 'The containers could not be read: "docker ps" failed', 'containers' => 'The containers could not be read: "docker inspect" failed', 'images' => 'The images could not be read: "docker image inspect" failed'] as $section => $message) {
+            if (array_key_exists("error:{$section}", $sections)) {
+                return $failed($message.': '.Shell::reason($sections["error:{$section}"]));
+            }
+        }
+
+        $inspected = Shell::jsonArray($sections['containers'] ?? '');
+        $images = Shell::jsonArray($sections['images'] ?? '');
+
+        if ($inspected === null || $images === null) {
+            return $failed('The '.($inspected === null ? 'containers' : 'images').' could not be read: the answer of "docker inspect" is not complete JSON ('
+                .number_format(strlen($sections[$inspected === null ? 'containers' : 'images'])).' bytes).');
         }
 
         $compose = trim($sections['compose'] ?? '');
         $stats = collect(Shell::jsonLines($sections['stats'] ?? ''))->keyBy(fn (array $line): string => (string) ($line['ID'] ?? $line['Container'] ?? ''));
-        $containers = $this->containers(Shell::jsonLines($sections['containers'] ?? ''), Shell::jsonLines($sections['ps'] ?? ''));
+        $containers = $this->containers($inspected, Shell::jsonLines($sections['ps'] ?? ''));
 
         foreach ($containers as &$container) {
             $usage = $stats->get($container['id']) ?? $stats->first(fn (array $line): bool => ($line['Name'] ?? null) === $container['name']);
@@ -121,14 +138,25 @@ class ServerInspector
         }
         unset($container);
 
+        // What is nice to have and could not be read is said next to the listing.
+        $warnings = [];
+
+        foreach (['stats' => 'CPU and memory could not be read', 'df' => 'The use of the disk could not be read'] as $section => $message) {
+            if (array_key_exists("error:{$section}", $sections)) {
+                $warnings[] = $message.': '.Shell::reason($sections["error:{$section}"]);
+            }
+        }
+
         return [
             'status' => DockerServer::CHECKED,
             'docker_version' => $version,
-            'compose_version' => preg_match('/^v?(\d+(\.\d+)+\S*)/', $compose, $match) === 1 ? $match[1] : null,
+            // A server without the compose plugin answers with an error here, which is an answer.
+            'compose_version' => preg_match('/^v?(\\d+(\\.\\d+)+\\S*)/', $compose, $match) === 1 ? $match[1] : null,
             'via' => trim($sections['via'] ?? '') === 'sudo' ? 'sudo' : 'user',
             'containers' => $containers,
-            'images' => $this->images(Shell::jsonLines($sections['images'] ?? '')),
+            'images' => $this->images($images),
             'disk' => $this->disk(Shell::jsonLines($sections['df'] ?? '')),
+            'warnings' => $warnings,
             'error' => null,
         ];
     }
@@ -146,31 +174,33 @@ class ServerInspector
         $containers = [];
 
         foreach ($inspected as $item) {
-            $name = ltrim((string) ($item['Name'] ?? ''), '/');
+            $name = ltrim((string) data_get($item, 'Name', ''), '/');
 
             if (! Shell::validName($name)) {
                 continue;
             }
 
-            $labels = is_array($item['Labels'] ?? null) ? $item['Labels'] : [];
+            // Every field is optional: Docker leaves out what a container does not have.
+            $labels = (array) data_get($item, 'Config.Labels', []);
+            $health = data_get($item, 'State.Health.Status');
 
-            $containers[(string) ($item['Id'] ?? $name)] = [
-                'id' => (string) ($item['Id'] ?? ''),
+            $containers[(string) data_get($item, 'Id', $name)] = [
+                'id' => (string) data_get($item, 'Id', ''),
                 'name' => $name,
-                'image' => (string) ($item['Image'] ?? ''),
-                'image_id' => (string) ($item['ImageId'] ?? ''),
+                'image' => (string) data_get($item, 'Config.Image', ''),
+                'image_id' => (string) data_get($item, 'Image', ''),
                 ...$this->compose($labels),
-                'version_label' => $this->label($labels, 'org.opencontainers.image.version'),
-                'state' => (string) ($item['Status'] ?? 'unknown'),
-                'health' => is_string($item['Health'] ?? null) && $item['Health'] !== '' && $item['Health'] !== 'none' ? $item['Health'] : null,
-                'exit_code' => (int) ($item['ExitCode'] ?? 0),
-                'oom_killed' => ($item['OOMKilled'] ?? false) === true,
-                'started_at' => $this->time($item['StartedAt'] ?? null),
-                'finished_at' => $this->time($item['FinishedAt'] ?? null),
-                'created_at' => $this->time($item['Created'] ?? null),
-                'restart_policy' => (string) ($item['RestartPolicy'] ?? '') ?: 'no',
-                'restart_count' => (int) ($item['RestartCount'] ?? 0),
-                'ports' => $this->ports($item['Ports'] ?? null),
+                'version_label' => $this->label($labels, 'org.opencontainers.image.version', 100),
+                'state' => (string) data_get($item, 'State.Status', 'unknown'),
+                'health' => is_string($health) && $health !== '' && $health !== 'none' ? $health : null,
+                'exit_code' => (int) data_get($item, 'State.ExitCode', 0),
+                'oom_killed' => data_get($item, 'State.OOMKilled') === true,
+                'started_at' => $this->time(data_get($item, 'State.StartedAt')),
+                'finished_at' => $this->time(data_get($item, 'State.FinishedAt')),
+                'created_at' => $this->time(data_get($item, 'Created')),
+                'restart_policy' => (string) data_get($item, 'HostConfig.RestartPolicy.Name', '') ?: 'no',
+                'restart_count' => (int) data_get($item, 'RestartCount', 0),
+                'ports' => $this->ports(data_get($item, 'NetworkSettings.Ports')),
             ];
         }
 
@@ -195,7 +225,7 @@ class ServerInspector
                 'image' => (string) ($item['Image'] ?? ''),
                 'image_id' => '',
                 ...$this->compose($labels),
-                'version_label' => $this->label($labels, 'org.opencontainers.image.version'),
+                'version_label' => $this->label($labels, 'org.opencontainers.image.version', 100),
                 'state' => (string) ($item['State'] ?? 'unknown'),
                 'health' => preg_match('/\((healthy|unhealthy|health: starting)\)/', (string) ($item['Status'] ?? ''), $match) === 1 ? str_replace('health: ', '', $match[1]) : null,
                 'exit_code' => preg_match('/^Exited \((\d+)\)/', (string) ($item['Status'] ?? ''), $match) === 1 ? (int) $match[1] : 0,
@@ -277,18 +307,21 @@ class ServerInspector
         $images = [];
 
         foreach ($lines as $item) {
-            $labels = is_array($item['Labels'] ?? null) ? $item['Labels'] : [];
+            $labels = (array) data_get($item, 'Config.Labels', []);
+            $kept = [];
 
-            $images[(string) ($item['Id'] ?? '')] = [
-                'repo_tags' => array_values(array_filter((array) ($item['RepoTags'] ?? []), 'is_string')),
-                'repo_digests' => array_values(array_filter((array) ($item['RepoDigests'] ?? []), 'is_string')),
-                'created_at' => $this->time($item['Created'] ?? null),
-                'platform' => trim(($item['Os'] ?? '').'/'.($item['Architecture'] ?? ''), '/') ?: null,
-                // What the image says about itself, in the labels the Open Container Initiative names for that.
-                'labels' => collect($labels)
-                    ->filter(fn (mixed $value, string $key): bool => str_starts_with($key, 'org.opencontainers.image.') && is_string($value) && $value !== '')
-                    ->map(fn (string $value): string => mb_substr($value, 0, 300))
-                    ->take(12)->all(),
+            foreach (self::IMAGE_LABELS as $name) {
+                if (($value = $this->label($labels, "org.opencontainers.image.{$name}", 300)) !== null) {
+                    $kept["org.opencontainers.image.{$name}"] = $value;
+                }
+            }
+
+            $images[(string) data_get($item, 'Id', '')] = [
+                'repo_tags' => array_values(array_filter((array) data_get($item, 'RepoTags', []), 'is_string')),
+                'repo_digests' => array_values(array_filter((array) data_get($item, 'RepoDigests', []), 'is_string')),
+                'created_at' => $this->time(data_get($item, 'Created')),
+                'platform' => trim(data_get($item, 'Os', '').'/'.data_get($item, 'Architecture', ''), '/') ?: null,
+                'labels' => $kept,
             ];
         }
 
@@ -315,11 +348,11 @@ class ServerInspector
     /**
      * @param  array<string, mixed>  $labels
      */
-    private function label(array $labels, string $key): ?string
+    private function label(array $labels, string $key, int $length = 2000): ?string
     {
         $value = $labels[$key] ?? null;
 
-        return is_string($value) && trim($value) !== '' ? mb_substr(trim($value), 0, 2000) : null;
+        return is_string($value) && trim($value) !== '' ? mb_substr(trim($value), 0, $length) : null;
     }
 
     /**

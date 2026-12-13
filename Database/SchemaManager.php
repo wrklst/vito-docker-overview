@@ -36,6 +36,8 @@ class SchemaManager
                 $table->longText('updates')->nullable();
                 // The compose projects "Update all projects" leaves alone.
                 $table->text('manual_projects')->nullable();
+                // What of a listing could not be read without making the listing useless.
+                $table->text('warnings')->nullable();
                 $table->text('error')->nullable();
                 $table->timestamp('checked_at')->nullable();
                 $table->timestamp('updates_checked_at')->nullable();
@@ -60,6 +62,12 @@ class SchemaManager
                 $table->timestamps();
                 $table->index(['server_id', 'scope', 'target']);
             });
+        }
+
+        // Columns that came with later versions. A plugin has no migrations Vito would run on an update, so the
+        // table is brought up to date here.
+        if (! Schema::hasColumn(self::SERVERS, 'warnings')) {
+            Schema::table(self::SERVERS, fn (Blueprint $table) => $table->text('warnings')->nullable());
         }
 
         self::$ready = true;

@@ -8,6 +8,7 @@ use App\Notifications\GenericNotification;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\Shell;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Urls;
+use Illuminate\Support\Carbon;
 use Throwable;
 
 /**
@@ -17,10 +18,22 @@ use Throwable;
  * compared with the digest Docker recorded when it pulled the image. And is there a newer version: the tags of
  * the registry are searched for ones of the same kind above the tag in use. Nothing is pulled and nothing changes.
  *
- * No answer is ever an error of the page: an image that cannot be asked about is "unknown", with the reason.
+ * Who asks for the digest. Vito asks first, with a HEAD request and without signing in: that works for every
+ * public image and Docker Hub does not count it against its limit on pulls. Where the registry refuses Vito or
+ * Vito may not ask it (a private image, a registry on the server's own network), the server asks, with the
+ * sign-in it has: `docker buildx imagetools inspect --raw`, one request, of which the checksum is the digest.
+ *
+ * An image nobody knows is a local one. Whether Docker recorded a digest for an image says nothing about that:
+ * with the containerd image store an image built on the server has one, too.
+ *
+ * No answer is ever an error of the page: an image that cannot be asked about is "unknown", with the reason. A
+ * registry that limits requests is left alone, and what was known about its images stays.
  */
 class UpdateChecker
 {
+    /** What the server's own question ended with, besides the kinds of RegistryException. */
+    private const string NO_BUILDX = 'no_buildx';
+
     public function __construct(private readonly Registry $registry) {}
 
     public function check(Server $server, DockerServer $record): DockerServer
@@ -30,50 +43,31 @@ class UpdateChecker
         }
 
         $before = $record->outdatedImages();
+        $previous = $record->updates ?? [];
         $known = $record->updates_checked_at !== null;
         $updates = [];
-        $ask = [];
+        $answers = [];
 
         foreach ($this->imagesInUse($record) as $name => $ids) {
-            $updates[$name] = $this->local($record, (string) $name, $ids);
+            $name = (string) $name;
+            $updates[$name] = $this->local($record, $name, $ids);
 
             if ($updates[$name]['state'] === null) {
-                $ask[] = (string) $name;
+                $answers[$name] = $this->askRegistry($name);
             }
         }
 
-        $remote = $ask === [] ? [] : $this->askServer($server, $ask);
+        // What Vito could not find out and the server may know better.
+        $forServer = array_keys(array_filter($answers, fn (array $answer): bool => $answer['digest'] === null
+            && (RegistryException::meansAbsent($answer['kind']) || $answer['kind'] === RegistryException::NOT_ASKED)));
+        $fromServer = $forServer === [] ? [] : $this->askServer($server, $forServer);
 
-        foreach ($ask as $name) {
-            $image = ImageReference::parse($name);
-            $answer = $remote[$name] ?? ['digest' => null, 'reason' => 'The server was not asked.'];
-            $source = 'server';
-
-            // Where the server cannot tell (no buildx, or its question failed), Vito asks the registry itself.
-            if ($answer['digest'] === null && $image !== null) {
-                try {
-                    $answer = ['digest' => $this->registry->digest($image), 'reason' => null];
-                    $source = 'registry';
-                } catch (RegistryException $exception) {
-                    $answer['reason'] = trim(($answer['reason'] ?? '').' '.$exception->getMessage());
-                }
-            }
-
-            $updates[$name] = [
-                ...$updates[$name],
-                'state' => match (true) {
-                    $answer['digest'] === null => DockerServer::UNKNOWN,
-                    in_array($answer['digest'], $updates[$name]['local_digests'], true) => DockerServer::CURRENT,
-                    default => DockerServer::OUTDATED,
-                },
-                'remote_digest' => $answer['digest'],
-                'source' => $answer['digest'] === null ? null : $source,
-                'reason' => $answer['digest'] === null ? mb_substr((string) $answer['reason'], 0, 400) : null,
-            ];
+        foreach ($answers as $name => $answer) {
+            $updates[$name] = $this->decide($updates[$name], $answer, $fromServer[$name] ?? null, $previous[$name] ?? null);
         }
 
         foreach ($updates as $name => $update) {
-            $updates[$name] = [...$update, ...$this->versions((string) $name, $update['state']), 'checked_at' => now()->toIso8601String()];
+            $updates[$name] = [...$update, ...$this->versions((string) $name, $update['state'], $previous[$name] ?? null), 'checked_at' => now()->toIso8601String()];
         }
 
         $record->forceFill(['updates' => $updates, 'updates_checked_at' => now()])->save();
@@ -126,57 +120,157 @@ class UpdateChecker
         $image = Shell::validImage($name) ? ImageReference::parse($name) : null;
         $recorded = collect($ids)->map(fn (string $id): array => ($record->images ?? [])[$id]['repo_digests'] ?? []);
 
-        // Built on the server or loaded from a file: Docker recorded no registry for it.
+        // Not a name a registry could be asked for, or Docker recorded no digest at all: never pulled from anywhere.
         if ($image === null || $recorded->contains(fn (array $digests): bool => $digests === [])) {
-            return $entry(DockerServer::LOCAL);
+            return $entry(DockerServer::LOCAL, 'Built or loaded on the server: Docker recorded no registry for this image.');
         }
 
         if ($image->digest !== null) {
             return $entry(DockerServer::PINNED, 'The container names its image by digest, so it never changes by itself.');
         }
 
-        // Per running image the digests it was pulled with from this repository. All of them have to be the
-        // registry's present one for the image to count as current, so only what they share is kept.
-        $perImage = $recorded->map(fn (array $digests): array => array_values(array_filter(array_map($image->digestIn(...), $digests))));
+        // Per running image the digests Docker recorded for this repository. All running images have to be the
+        // registry's present one for the image to count as current, so only what they share is kept. Two
+        // containers of the same name on different images share none: one of them is behind for certain.
+        $shared = $recorded
+            ->map(fn (array $digests): array => array_values(array_filter(array_map($image->digestIn(...), $digests))))
+            ->reduce(fn (?array $shared, array $digests): array => $shared === null ? $digests : array_values(array_intersect($shared, $digests)));
 
-        if ($perImage->contains(fn (array $digests): bool => $digests === [])) {
-            // It has a digest, but of another repository: it was tagged on the server under this name.
-            return $entry(DockerServer::LOCAL);
-        }
-
-        // Two containers of the same name on different images share none: one of them is behind for certain.
-        return $entry(null, null, $perImage->reduce(fn (?array $shared, array $digests): array => $shared === null ? $digests : array_values(array_intersect($shared, $digests))) ?? []);
+        return $entry(null, null, $shared ?? []);
     }
 
     /**
-     * Have the server ask the registries: it is signed in where its images are private, and it is the one whose
-     * pulls count against a registry's limit anyway.
+     * @return array{digest: ?string, kind: ?string, reason: ?string}
+     */
+    private function askRegistry(string $name): array
+    {
+        $image = ImageReference::parse($name);
+
+        if ($image === null) {
+            return ['digest' => null, 'kind' => RegistryException::ERROR, 'reason' => 'The name of the image cannot be read.'];
+        }
+
+        try {
+            return ['digest' => $this->registry->digest($image), 'kind' => null, 'reason' => null];
+        } catch (RegistryException $exception) {
+            return ['digest' => null, 'kind' => $exception->kind, 'reason' => $exception->getMessage()];
+        }
+    }
+
+    /**
+     * The state of an image from what the registry told Vito and, where it was asked, the server.
+     *
+     * @param  array{state: ?string, reason: ?string, local_digests: list<string>, remote_digest: ?string, source: ?string}  $update
+     * @param  array{digest: ?string, kind: ?string, reason: ?string}  $registry
+     * @param  array{digest: ?string, kind: ?string, reason: ?string}|null  $server
+     * @param  array<string, mixed>|null  $previous
+     * @return array<string, mixed>
+     */
+    private function decide(array $update, array $registry, ?array $server, ?array $previous): array
+    {
+        $digest = $registry['digest'] ?? $server['digest'] ?? null;
+
+        if ($digest !== null) {
+            return [
+                ...$update,
+                'state' => in_array($digest, $update['local_digests'], true) ? DockerServer::CURRENT : DockerServer::OUTDATED,
+                'remote_digest' => $digest,
+                'source' => $registry['digest'] !== null ? 'registry' : 'server',
+            ];
+        }
+
+        // Nobody has it: the registry refused or does not know it, and so did the server's own question (or the
+        // server has nothing to ask with). Docker Hub answers the same for "does not exist" and "is private".
+        $vitoSaysAbsent = RegistryException::meansAbsent($registry['kind']);
+        $serverSaysAbsent = $server !== null && RegistryException::meansAbsent($server['kind']);
+
+        if (($vitoSaysAbsent && ($serverSaysAbsent || ($server['kind'] ?? null) === self::NO_BUILDX))
+            || ($registry['kind'] === RegistryException::NOT_ASKED && $serverSaysAbsent)) {
+            return [...$update, 'state' => DockerServer::LOCAL, 'reason' => 'No registry has this image under that name: it was built or tagged on the server, '
+                .'its tag is gone from the registry, or it is private and the server is not signed in.'];
+        }
+
+        $reason = trim($registry['reason'].' '.($server['reason'] ?? ''));
+        $limited = in_array(RegistryException::RATE_LIMITED, [$registry['kind'], $server['kind'] ?? null], true);
+
+        // A registry that limits requests is not a reason to forget what was known an hour or a day ago.
+        if ($limited && is_array($previous) && in_array($previous['state'] ?? null, [DockerServer::CURRENT, DockerServer::OUTDATED], true)
+            && ($previous['local_digests'] ?? []) === $update['local_digests']) {
+            return [
+                ...$update,
+                'state' => $previous['state'],
+                'remote_digest' => $previous['remote_digest'] ?? null,
+                'source' => $previous['source'] ?? null,
+                'reason' => 'As of '.Carbon::parse($previous['asked_at'] ?? $previous['checked_at'] ?? now())->format('M j, H:i').' UTC. '.$reason,
+                'asked_at' => $previous['asked_at'] ?? $previous['checked_at'] ?? null,
+            ];
+        }
+
+        return [...$update, 'state' => DockerServer::UNKNOWN, 'reason' => mb_substr($reason, 0, 500)];
+    }
+
+    /**
+     * Have the server ask the registries for the images Vito could not ask about: it is signed in where its
+     * images are private, and it reaches registries on its own network.
      *
      * @param  list<string>  $names
-     * @return array<string, array{digest: ?string, reason: ?string}>
+     * @return array<string, array{digest: ?string, kind: ?string, reason: ?string}>
      */
     private function askServer(Server $server, array $names): array
     {
-        try {
-            $sections = Shell::sections($server->ssh()->exec($this->script($names), timeout: 300));
-        } catch (Throwable $exception) {
-            return array_fill_keys($names, ['digest' => null, 'reason' => 'The server could not be asked: '.mb_substr($exception->getMessage(), 0, 200)]);
+        $answers = [];
+        $ask = [];
+
+        foreach ($names as $name) {
+            $registry = ImageReference::parse($name)?->registry;
+            $until = $registry === null ? null : Registry::backedOffUntil($registry, "server-{$server->id}");
+
+            if ($until !== null) {
+                $answers[$name] = ['digest' => null, 'kind' => RegistryException::RATE_LIMITED, 'reason' => 'The registry limits the requests of the server. It is asked again after '.Carbon::createFromTimestamp($until)->format('H:i').' UTC.'];
+            } elseif ($registry !== null) {
+                $ask[] = $name;
+            }
         }
 
-        $answers = [];
+        if ($ask === []) {
+            return $answers;
+        }
 
-        foreach ($names as $index => $name) {
+        try {
+            $sections = Shell::sections($server->ssh()->exec($this->script($ask), timeout: 300));
+        } catch (Throwable $exception) {
+            $failed = ['digest' => null, 'kind' => RegistryException::ERROR, 'reason' => 'The server could not be asked: '.mb_substr($exception->getMessage(), 0, 200)];
+
+            return [...$answers, ...array_fill_keys($ask, $failed)];
+        }
+
+        $why = array_key_exists('no_buildx', $sections) ? [self::NO_BUILDX, 'The server has no "docker buildx" to ask the registry with.'] : null;
+
+        foreach (['no_docker' => 'Docker is not installed on the server.', 'no_access' => 'Docker answers neither the SSH user nor sudo on the server.'] as $flag => $message) {
+            $why = array_key_exists($flag, $sections) ? [RegistryException::ERROR, $message] : $why;
+        }
+
+        foreach ($ask as $index => $name) {
             $answers[$name] = match (true) {
-                array_key_exists('no_buildx', $sections) => ['digest' => null, 'reason' => 'The server has no "docker buildx" to ask the registry with.'],
-                array_key_exists("digest:{$index}", $sections) => $this->parseManifest($sections["digest:{$index}"]),
-                default => ['digest' => null, 'reason' => 'The server gave no answer for this image.'],
+                $why !== null => ['digest' => null, 'kind' => $why[0], 'reason' => $why[1]],
+                array_key_exists("digest:{$index}", $sections) => $this->parseAnswer($sections["digest:{$index}"]),
+                default => ['digest' => null, 'kind' => RegistryException::ERROR, 'reason' => 'The server gave no answer for this image.'],
             };
+
+            if ($answers[$name]['kind'] === RegistryException::RATE_LIMITED) {
+                Registry::backOff((string) ImageReference::parse($name)?->registry, 3600, "server-{$server->id}");
+            }
         }
 
         return $answers;
     }
 
     /**
+     * The script that has the server ask for digests. Per image one request for the manifest as the registry
+     * stores it; its checksum is the digest. (The same command with a --format template costs a request per
+     * platform of the image, which a registry that counts pulls does not forgive.) After the first "too many
+     * requests" of a registry, no further image of that registry is asked.
+     *
      * @param  list<string>  $names
      */
     public function script(array $names): string
@@ -186,56 +280,75 @@ class UpdateChecker
         $questions = '';
 
         foreach ($names as $index => $name) {
-            if (Shell::validImage($name)) {
-                $questions .= "echo \"{$marker}digest:{$index}\"; dkt 30 buildx imagetools inspect ".escapeshellarg($name)." --format '{{json .Manifest}}' 2>&1 | tail -c 60000 || true; echo\n";
+            $image = Shell::validImage($name) ? ImageReference::parse($name) : null;
+
+            if ($image !== null) {
+                $questions .= "digest {$index} ".escapeshellarg($image->registry).' '.escapeshellarg($name)."\n";
             }
         }
 
         return <<<BASH
         {$locate}
-        if dk buildx version >/dev/null 2>&1; then :
+        if ! dk buildx version >/dev/null 2>&1; then echo "{$marker}no_buildx"; echo "{$marker}end"; exit 0; fi
+        WORK=\$(mktemp -d)
+        LIMITED=" "
+        digest() {
+            echo "{$marker}digest:\$1"
+            case "\$LIMITED" in *" \$2 "*) echo "limited"; return 0 ;; esac
+            CODE=0
+            dkt 30 buildx imagetools inspect --raw "\$3" > "\$WORK/manifest" 2> "\$WORK/said" || CODE=\$?
+            if [ "\$CODE" = "0" ] && [ -s "\$WORK/manifest" ]; then
+                echo "digest sha256:\$( (sha256sum < "\$WORK/manifest" 2>/dev/null || shasum -a 256 < "\$WORK/manifest") | cut -d' ' -f1)"
+            else
+                echo "failed \$CODE"
+                tail -c 600 "\$WORK/said"
+                if grep -qiE 'toomanyrequests|too many requests|429' "\$WORK/said"; then LIMITED="\$LIMITED\$2 "; fi
+            fi
+            echo
+        }
         {$questions}
-        else echo "{$marker}no_buildx"; fi
+        rm -rf "\$WORK"
         echo "{$marker}end"
         BASH;
     }
 
     /**
-     * What `docker buildx imagetools inspect --format '{{json .Manifest}}'` said: the digest, or why there is none.
+     * What the server's question for one image ended with: the digest, or why there is none.
      *
-     * @return array{digest: ?string, reason: ?string}
+     * @return array{digest: ?string, kind: ?string, reason: ?string}
      */
-    public function parseManifest(string $output): array
+    public function parseAnswer(string $output): array
     {
-        $manifest = json_decode(trim($output), true);
+        $output = trim($output);
 
-        if (! is_array($manifest)) {
-            $manifest = Shell::jsonLines($output)[0] ?? null;
+        if (preg_match('/\Adigest (sha256:[a-f0-9]{64})\z/', $output, $match) === 1) {
+            return ['digest' => $match[1], 'kind' => null, 'reason' => null];
         }
 
-        $digest = is_array($manifest) ? ($manifest['digest'] ?? null) : null;
-
-        if (is_string($digest) && preg_match('/\Asha256:[a-f0-9]{64}\z/', $digest) === 1) {
-            return ['digest' => $digest, 'reason' => null];
+        if ($output === 'limited') {
+            return ['digest' => null, 'kind' => RegistryException::RATE_LIMITED, 'reason' => 'The registry limits the requests of the server, so this image was not asked about.'];
         }
 
-        $said = trim((string) preg_replace('/\s+/', ' ', $output));
+        $said = Shell::reason((string) preg_replace('/\Afailed \d+/', '', $output));
 
-        return ['digest' => null, 'reason' => match (true) {
-            $said === '' => 'The registry did not answer the server in time.',
-            (bool) preg_match('/toomanyrequests|rate limit|429/i', $said) => 'The registry limits the requests of the server at the moment.',
-            (bool) preg_match('/unauthorized|denied|authentication required|401|403/i', $said) => 'The registry wants a sign-in the server does not have for this image.',
-            (bool) preg_match('/not found|manifest unknown|404/i', $said) => 'The registry does not know this image or tag.',
-            default => 'The server could not ask the registry: '.mb_substr($said, 0, 200),
-        }];
+        [$kind, $reason] = match (true) {
+            (bool) preg_match('/toomanyrequests|too many requests|rate limit|\b429\b/i', $output) => [RegistryException::RATE_LIMITED, 'The registry limits the requests of the server at the moment.'],
+            str_starts_with($output, 'failed 124') => [RegistryException::UNREACHABLE, 'The registry did not answer the server in time.'],
+            (bool) preg_match('/unauthorized|denied|insufficient_scope|authentication required|authorization failed|\b40[13]\b/i', $output) => [RegistryException::DENIED, 'The registry wants a sign-in the server does not have for this image.'],
+            (bool) preg_match('/not found|manifest unknown|name unknown|\b404\b/i', $output) => [RegistryException::NOT_FOUND, 'The registry does not know this image or tag, the server was told.'],
+            default => [RegistryException::ERROR, 'The server could not ask the registry: '.$said],
+        };
+
+        return ['digest' => null, 'kind' => $kind, 'reason' => $reason];
     }
 
     /**
      * Newer version tags of the same kind, where the tag is a version and the registry can be asked.
      *
+     * @param  array<string, mixed>|null  $previous
      * @return array{newer: list<string>, newest: ?string, tags_reason: ?string}
      */
-    private function versions(string $name, ?string $state): array
+    private function versions(string $name, ?string $state, ?array $previous): array
     {
         $none = ['newer' => [], 'newest' => null, 'tags_reason' => null];
         $image = ImageReference::parse($name);
@@ -247,7 +360,10 @@ class UpdateChecker
         try {
             $newer = TagShape::newer($image->tag, $this->registry->tags($image, TagShape::hint($image->tag)));
         } catch (RegistryException $exception) {
-            return [...$none, 'tags_reason' => $exception->getMessage()];
+            // What was found before a registry started limiting requests still holds.
+            $kept = $exception->kind === RegistryException::RATE_LIMITED && is_array($previous) ? array_values((array) ($previous['newer'] ?? [])) : [];
+
+            return ['newer' => $kept, 'newest' => $kept[0] ?? null, 'tags_reason' => $exception->getMessage()];
         }
 
         return ['newer' => array_slice($newer, 0, 10), 'newest' => $newer[0] ?? null, 'tags_reason' => null];

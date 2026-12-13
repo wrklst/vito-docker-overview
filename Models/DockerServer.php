@@ -22,6 +22,7 @@ use Illuminate\Support\Carbon;
  * @property ?list<array<string, mixed>> $disk
  * @property ?array<string, array<string, mixed>> $updates
  * @property ?list<string> $manual_projects
+ * @property ?list<string> $warnings
  * @property ?string $error
  * @property ?Carbon $checked_at
  * @property ?Carbon $updates_checked_at
@@ -256,12 +257,47 @@ class DockerServer extends Model
     }
 
     /**
-     * Whether "pull and up" can be run for a project: compose has to be there, and the files it was started from
-     * have to be known.
+     * Whether "pull and up" can be run for a project: compose has to be there, the files it was started from
+     * have to be known, and at least one of its images has to come from a registry.
      */
     public function canUpdate(string $project): bool
     {
-        return $this->compose_version !== null && ($this->project($project)['config_files'] ?? []) !== [];
+        return $this->compose_version !== null && ($this->project($project)['config_files'] ?? []) !== [] && $this->pullableServices($project) !== [];
+    }
+
+    /**
+     * The services of a project whose image a registry can be asked for. An image that only exists on the
+     * server cannot be pulled, and compose gives up on the whole project when one pull fails; so such a service
+     * is left out of the pull and keeps its image.
+     *
+     * @return list<string>
+     */
+    public function pullableServices(string $project): array
+    {
+        $services = [];
+
+        foreach ($this->project($project)['containers'] ?? [] as $container) {
+            $service = $container['service'] ?? null;
+
+            if (is_string($service) && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z/', $service) === 1 && ($this->updateOf($container)['state'] ?? null) !== self::LOCAL) {
+                $services[$service] = true;
+            }
+        }
+
+        return array_keys($services);
+    }
+
+    /**
+     * The services of a project that are left out of a pull, because their image is a local one.
+     *
+     * @return list<string>
+     */
+    public function localServices(string $project): array
+    {
+        return array_values(array_unique(array_filter(array_map(
+            fn (array $container): ?string => ($this->updateOf($container)['state'] ?? null) === self::LOCAL ? ($container['service'] ?? null) : null,
+            $this->project($project)['containers'] ?? [],
+        ))));
     }
 
     /**
@@ -275,6 +311,7 @@ class DockerServer extends Model
             'disk' => 'array',
             'updates' => 'array',
             'manual_projects' => 'array',
+            'warnings' => 'array',
             'checked_at' => 'datetime',
             'updates_checked_at' => 'datetime',
         ];

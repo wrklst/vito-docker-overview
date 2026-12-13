@@ -1,10 +1,14 @@
 <?php
 
+use App\Facades\SSH;
+use App\Models\ServerLog;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\Shell;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Database\SchemaManager;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Inspector\ServerInspector;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Plugin;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 require_once __DIR__.'/../fixtures.php';
@@ -12,7 +16,10 @@ require_once __DIR__.'/../fixtures.php';
 uses(TestCase::class, RefreshDatabase::class);
 
 beforeEach(function (): void {
-    (new Plugin)->boot();
+    SchemaManager::forget();
+    $plugin = new Plugin;
+    $plugin->install();
+    $plugin->boot();
 });
 
 test('containers are read with their compose project, image, state, ports and use of cpu and memory', function (): void {
@@ -111,7 +118,7 @@ test('docker that cannot be reached or a listing that was cut off counts as a fa
 
     expect($attributes['status'])->toBe(DockerServer::FAILED)->and($attributes['error'])->toContain($reason);
 })->with([
-    'neither the user nor sudo' => ["###dko:no_access\n###dko:end\n", 'neither the SSH user nor sudo'],
+    'neither the user nor sudo, as a real host said it' => ["###dko:no_access\npermission denied while trying to connect to the docker API at unix:///var/run/docker.sock\nsudo: a password is required\n###dko:end\n", 'sudo: a password is required'],
     'cut off' => ["###dko:via\nuser\n###dko:version\n27.3.1\n###dko:compose\n", 'cut off'],
     'no version' => ["###dko:via\nuser\n###dko:version\n\n###dko:end\n", 'did not report its version'],
 ]);
@@ -126,7 +133,7 @@ test('names that could not be put into a command never enter the listing', funct
     $attributes = (new ServerInspector)->parse(dkoListing([
         'containers' => [
             dkoContainer('fine', 'redis:8-alpine', ['project' => 'bad; rm -rf /', 'working_dir' => '/srv/$(reboot)']),
-            str_replace('"/evil"', '"/evil;reboot"', dkoContainer('evil', 'redis:8-alpine')),
+            [...dkoContainer('evil', 'redis:8-alpine'), 'Name' => '/evil;reboot'],
             dkoContainer('quoted', 'redis:8-alpine', ['project' => 'shop', 'working_dir' => "/srv/it's", 'config_files' => "/srv/it's/compose.yml,/srv/ok/compose.yml"]),
         ],
         'ps' => [],
@@ -158,7 +165,7 @@ test('only names docker itself allows count as names', function (string $name, b
     [str_repeat('a', 129), false],
 ]);
 
-test('the listing only reads, asks docker for chosen fields and never for the environment of a container', function (): void {
+test('the listing only reads and its script is valid', function (): void {
     $script = (new ServerInspector)->script();
     $file = tempnam(sys_get_temp_dir(), 'dko');
     file_put_contents($file, 'set -e; '.$script);
@@ -168,14 +175,169 @@ test('the listing only reads, asks docker for chosen fields and never for the en
     expect($status)->toBe(0, implode("\n", $lines))
         ->and($script)
         ->toContain('sudo -n docker')
+        ->toContain('ask containers dk inspect $IDS')
+        ->toContain('ask images dk image inspect $IMAGES')
         ->toContain('stats --no-stream')
         ->toContain('system df')
-        ->not->toContain('.Config.Env')
-        ->not->toContain('{{json .}}\' $IDS')
+        // Fields are picked in PHP. A template on the server fails for every object that lacks one of its keys.
+        ->not->toContain('{{json .Config')
+        ->not->toContain('.State.Health')
         ->not->toContain(' rm ')
         ->not->toContain('prune')
         ->not->toContain(' pull')
         ->not->toContain(' down');
+});
+
+test('the listing of a real host is read: docker 29 with the containerd image store, as its script printed it', function (): void {
+    $attributes = (new ServerInspector)->parse(dkoReal()['raw']);
+    $containers = collect($attributes['containers'])->keyBy('name');
+
+    expect($attributes)
+        ->status->toBe(DockerServer::CHECKED)
+        ->error->toBeNull()
+        ->warnings->toBe([])
+        ->docker_version->toBe('29.10.2')
+        ->compose_version->toBe('5.8.1')
+        ->via->toBe('sudo')
+        ->and($containers->keys()->all())->toBe(['envproj-cache-1', 'failed-job', 'oldtag-web-1', 'pinned', 'stack-postgres-1', 'stack-web-1', 'sws'])
+        // The container the first version lost: no health check, no published port, an image without labels.
+        ->and($containers['stack-postgres-1'])
+        ->image->toBe('postgres:16-alpine')
+        ->image_id->toBe('sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6')
+        ->project->toBe('stack')
+        ->service->toBe('postgres')
+        ->state->toBe('running')
+        ->health->toBeNull()
+        ->restart_policy->toBe('always')
+        ->ports->toBe([])
+        ->started_at->not->toBeNull()
+        ->cpu->not->toBeNull()
+        ->and($containers['stack-web-1'])
+        ->image->toBe('desk-custom:v1')
+        ->health->toBe('healthy')
+        ->ports->toBe(['127.0.0.1:3003→80/tcp'])
+        ->working_dir->toBe('/home/deskexample/desk.example/stack')
+        ->config_files->toBe(['/home/deskexample/desk.example/stack/docker-compose.yml'])
+        // A project that was started with --env-file: compose records the file.
+        ->and($containers['envproj-cache-1'])
+        ->project->toBe('envproj')
+        ->config_files->toBe(['/home/vito/dko-test/envproj/compose.yaml'])
+        ->env_files->toBe(['/home/vito/dko-test/envproj/custom.env'])
+        ->and($containers['failed-job'])->state->toBe('exited')->exit_code->toBe(3)->project->toBeNull()->restart_policy->toBe('no')->cpu->toBeNull()
+        ->and($containers['pinned']['image'])->toBe('redis@sha256:8ee762cfc4d740ebe5f1371b108487a129cf5fd68b40156d183fc17f0ae512dc')
+        ->and($containers['sws'])->version_label->toBe('2.33.0')->ports->toBe(['127.0.0.1:3011→80/tcp'])
+        ->and(array_column(DockerServer::make($attributes)->problems(), 'name'))->toBe(['failed-job'])
+        ->and($attributes['images'])->toHaveCount(5)
+        // With the containerd image store an image that was built on the server has a digest, too.
+        ->and($attributes['images']['sha256:69f6b52920d800bbf368d7d2c9e51d3505b21be328a065f086fbafe046ce33dc'])
+        ->repo_tags->toBe(['desk-custom:v1'])
+        ->repo_digests->toBe(['desk-custom@sha256:69f6b52920d800bbf368d7d2c9e51d3505b21be328a065f086fbafe046ce33dc'])
+        ->labels->toBe([])
+        ->platform->toBe('linux/arm64')
+        ->and($attributes['images']['sha256:04def7ef00cfb0dd7fb869e68a76140ce79cc607f0d5773b873c8d69d4f6fdbf']['labels'])->toHaveKey('org.opencontainers.image.version', '2.33.0')
+        ->and(array_column($attributes['disk'], 'type'))->toBe(['Images', 'Containers', 'Local Volumes', 'Build Cache']);
+});
+
+test('nothing that can hold a secret is kept: not the environment, not the command line, not a label someone put a token in', function (): void {
+    $real = dkoReal();
+
+    // The real listing holds the environment of every container, with the password of the database.
+    expect($real['raw'])->toContain('POSTGRES_PASSWORD=planted-postgres-password-456')->toContain('APP_SECRET=planted-env-secret-123');
+
+    $containers = $real['containers'];
+    $containers[0]['Config']['Cmd'] = ['server', '--token=planted-cmd-secret-789'];
+    $containers[0]['Args'] = ['--token=planted-cmd-secret-789'];
+    $containers[0]['Config']['Entrypoint'] = ['/run.sh', '--password', 'planted-entrypoint-secret'];
+    $containers[0]['Config']['Labels']['API_TOKEN'] = 'planted-label-secret-000';
+    $containers[0]['Config']['Labels']['org.opencontainers.image.secret'] = 'planted-label-secret-111';
+    $containers[0]['Config']['Labels']['traefik.http.middlewares.auth.basicauth.users'] = 'admin:planted-label-secret-222';
+    $containers[0]['HostConfig']['Binds'] = ['/srv/planted-secret-path:/data'];
+    $images = $real['images'];
+    $images[0]['Config']['Env'] = ['BUILD_TOKEN=planted-image-secret-333'];
+    $images[0]['Config']['Labels'] = ['org.opencontainers.image.version' => '1.0', 'DEPLOY_KEY' => 'planted-image-secret-444', 'org.opencontainers.image.token' => 'planted-image-secret-555'];
+
+    $attributes = (new ServerInspector)->parse(dkoListing(['containers' => $containers, 'images' => $images, 'ps' => $real['ps'], 'stats' => $real['stats']]));
+    $record = DockerServer::query()->create(['server_id' => $this->server->id, ...$attributes, 'checked_at' => now()]);
+    $stored = json_encode(DB::table($record->getTable())->get());
+
+    expect($attributes['status'])->toBe(DockerServer::CHECKED)
+        ->and($attributes['containers'])->toHaveCount(7)
+        ->and($stored)->toContain('stack-postgres-1')
+        ->not->toContain('planted')
+        ->not->toContain('POSTGRES_PASSWORD')
+        ->not->toContain('APP_SECRET')
+        ->not->toContain('API_TOKEN')
+        ->not->toContain('PG_SHA256')
+        ->not->toContain('basicauth')
+        // What an image says about itself in the labels meant for that is kept.
+        ->toContain('org.opencontainers.image.version');
+});
+
+test('a check writes nothing to the logs of the server and keeps no secret, whatever docker printed', function (): void {
+    SSH::fake(dkoReal()['raw']);
+
+    $record = (new ServerInspector)->inspect($this->server);
+
+    expect($record->status)->toBe(DockerServer::CHECKED)
+        ->and(ServerLog::query()->count())->toBe(0)
+        ->and(json_encode(DB::table($record->getTable())->get()))->not->toContain('planted')->not->toContain('PASSWORD');
+});
+
+test('a docker command that fails is shown with what it said, never as half a listing', function (string $section, string $said, string $expected): void {
+    $attributes = (new ServerInspector)->parse(dkoListing(errors: [$section => $said]));
+
+    expect($attributes)
+        ->status->toBe(DockerServer::FAILED)
+        ->containers->toBe([])
+        ->and($attributes['error'])->toContain('could not be read')->toContain($expected);
+})->with([
+    'inspect, as on docker 29 with a template' => ['containers', 'template parsing error: template: :1:363: executing "" at <.State.Health>: map has no entry for key "Health"', 'map has no entry for key "Health"'],
+    'image inspect' => ['images', 'Error response from daemon: No such image: sha256:38fc', 'No such image'],
+    'ps' => ['ps', 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?', 'Is the docker daemon running?'],
+    'version' => ['version', 'Error response from daemon: client version 1.57 is too new', 'client version 1.57 is too new'],
+]);
+
+test('what is only nice to have and fails is said next to the listing', function (): void {
+    $attributes = (new ServerInspector)->parse(dkoListing(['stats' => []], errors: ['stats' => 'no answer within the time limit', 'df' => 'Error response from daemon: a disk usage operation is already running']));
+
+    expect($attributes)->status->toBe(DockerServer::CHECKED)
+        ->and($attributes['containers'])->toHaveCount(7)
+        ->and($attributes['warnings'])->toBe([
+            'CPU and memory could not be read: no answer within the time limit',
+            'The use of the disk could not be read: Error response from daemon: a disk usage operation is already running',
+        ]);
+});
+
+test('an answer that was cut off is a failed check that says so, also inside the json of docker inspect', function (): void {
+    $listing = dkoListing();
+    $inside = substr($listing, 0, strpos($listing, '###dko:images') - 400)."\n###dko:images\n[]\n###dko:stats\n###dko:df\n###dko:end\n";
+
+    expect((new ServerInspector)->parse(substr($listing, 0, 9000)))->status->toBe(DockerServer::FAILED)
+        ->and((new ServerInspector)->parse(substr($listing, 0, 9000))['error'])->toContain('cut off')->toContain('9,000 bytes')
+        ->and((new ServerInspector)->parse($inside))->status->toBe(DockerServer::FAILED)
+        ->and((new ServerInspector)->parse($inside)['error'])->toContain('not complete JSON');
+});
+
+test('a server with hundreds of containers is read in one piece', function (): void {
+    $containers = [];
+    $stats = [];
+
+    for ($number = 1; $number <= 400; $number++) {
+        $containers[] = dkoContainer("worker-{$number}", 'redis:8-alpine', ['project' => 'project-'.($number % 20), 'service' => "worker-{$number}"]);
+        $stats[] = dkoStats("worker-{$number}", '0.10%', '10MiB', '0.1%');
+    }
+
+    $listing = dkoListing(['containers' => $containers, 'images' => [dkoImage('redis:8-alpine', ['redis@'.DKO_REDIS_DIGEST])], 'stats' => $stats, 'ps' => []]);
+    $started = microtime(true);
+    $attributes = (new ServerInspector)->parse($listing);
+
+    expect(strlen($listing))->toBeGreaterThan(3_000_000)
+        ->and($attributes)->status->toBe(DockerServer::CHECKED)
+        ->and($attributes['containers'])->toHaveCount(400)
+        ->and($attributes['containers'][399]['cpu'])->toBe('0.10%')
+        ->and(microtime(true) - $started)->toBeLessThan(5.0)
+        // What is kept of it is small.
+        ->and(strlen(json_encode($attributes['containers'])))->toBeLessThan(400_000);
 });
 
 test('docker is asked as the ssh user where that works', function (): void {
@@ -223,4 +385,26 @@ test('a server without a docker command ends the script as a server without dock
     expect($run['status'])->toBe(0, $run['output'])
         ->and($run['calls'])->toBe('')
         ->and((new ServerInspector)->parse($run['output'])['status'])->toBe(DockerServer::NO_DOCKER);
+});
+
+test('when docker inspect fails on the server the listing says what docker said', function (): void {
+    $stubs = dkoStubs();
+    $run = dkoRun((new ServerInspector)->script(), $stubs, ['DKO_FAILS' => 'inspect']);
+    $attributes = (new ServerInspector)->parse($run['output']);
+    dkoCleanUp($stubs);
+
+    expect($run['status'])->toBe(0, $run['output'])
+        ->and($attributes['status'])->toBe(DockerServer::FAILED)
+        ->and($attributes['error'])->toContain('"docker inspect" failed')->toContain('No such object');
+});
+
+test('when docker stats fails on the server the containers are still listed, with a note', function (): void {
+    $stubs = dkoStubs();
+    $run = dkoRun((new ServerInspector)->script(), $stubs, ['DKO_FAILS' => 'stats']);
+    $attributes = (new ServerInspector)->parse($run['output']);
+    dkoCleanUp($stubs);
+
+    expect($attributes['status'])->toBe(DockerServer::CHECKED)
+        ->and($attributes['containers'])->toHaveCount(7)
+        ->and($attributes['warnings'])->toBe(['CPU and memory could not be read: Error response from daemon: stats are not available']);
 });

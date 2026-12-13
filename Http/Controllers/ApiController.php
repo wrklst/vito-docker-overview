@@ -130,7 +130,7 @@ class ApiController extends Controller
         $known = $record !== null && Shell::validName($name) && ($scope === DockerAction::PROJECT ? $record->project($name) !== null : $record->container($name) !== null);
 
         abort_unless($known, 404, "The last listing of the server has no {$scope} of that name.");
-        abort_if($action === 'update' && ! $record->canUpdate($name), 422, 'The compose files of the project are not known, or the server has no docker compose.');
+        abort_if($action === 'update' && ! $record->canUpdate($name), 422, 'The project cannot be pulled: its compose files are not known, the server has no docker compose, or all of its images are local ones.');
         abort_if(RunActionJob::busy($server->id, $scope, $name, $record), 409, "Something is already being done to this {$scope}.");
 
         $started = RunActionJob::start($server, $scope, $name, $action, $request->user()?->id);

@@ -14,6 +14,7 @@ use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Plugin;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Urls;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
@@ -29,7 +30,13 @@ beforeEach(function (): void {
     $plugin->install();
     $plugin->boot();
     Queue::fake();
-    Http::fake(['hub.docker.com/*' => Http::response(['next' => null, 'results' => []]), 'ghcr.io/*' => Http::response(['tags' => []])]);
+    Cache::flush();
+    Http::fake([
+        'registry-1.docker.io/v2/library/postgres/manifests/18' => Http::response('', 200, ['Docker-Content-Digest' => DKO_POSTGRES_DIGEST]),
+        'hub.docker.com/*' => Http::response(['next' => null, 'results' => []]),
+        'ghcr.io/v2/*/tags/list*' => Http::response(['tags' => []]),
+        '*' => Http::response('', 500),
+    ]);
     $this->server->update(['name' => 'apps-one']);
     $this->record = dkoRecord($this->server, ['updates' => ['postgres:18' => dkoUpdate(DockerServer::OUTDATED)], 'updates_checked_at' => now()]);
 });
@@ -232,9 +239,9 @@ test('an update is run, written to the logs of the server, and the server is rea
 
     $this->get(Urls::index())->assertOk()->assertSee('Updating…')->assertSee('running since');
 
-    // The server answers the update, then the new listing, then the question for the digests.
-    $ssh = SSH::fake("###dko:step:pull\n db Pulling\n 6a1f Pulling fs layer\n 6a1f Downloading [=====>   ] 12MB/90MB\r 6a1f Pull complete\n db Pulled\n###dko:step:up\n Container calendar-db-1  Recreated\n Container calendar-db-1  Started\n\n###dko:end\n"
-        .dkoListing().dkoDigests(array_map(dkoManifest(...), [DKO_CALENDAR_DIGEST, DKO_POSTGRES_DIGEST, DKO_REDIS_DIGEST, DKO_HELPDESK_DIGEST, DKO_CALENDAR_DIGEST])));
+    // The server answers the update, in the words compose 5 used on a real host, and then the new listing.
+    $ssh = SSH::fake("###dko:step:pull\n Image postgres:18 Pulling\n 6a1f Pulling fs layer\n 6a1f Downloading [=====>   ] 12MB/90MB\r 6a1f Pull complete\n Image postgres:18 Pulled\n###dko:step:up\n Container calendar-db-1 Recreate\n Container calendar-db-1 Recreated\n Container calendar-db-1 Starting\n Container calendar-db-1 Started\n\n###dko:end\n"
+        .dkoListing());
 
     (new RunActionJob($action->id))->handle(app(Operator::class));
 
@@ -245,9 +252,10 @@ test('an update is run, written to the logs of the server, and the server is rea
         ->status->toBe(DockerAction::DONE)
         ->finished_at->not->toBeNull()
         // The narration of every layer is left out; results stay.
-        ->log->toBe("— pull\n db Pulling\n db Pulled\n— up\n Container calendar-db-1  Recreated\n Container calendar-db-1  Started")
+        ->log->toBe("— pull\n Image postgres:18 Pulling\n Image postgres:18 Pulled\n— up\n Container calendar-db-1 Recreate\n Container calendar-db-1 Recreated\n Container calendar-db-1 Starting\n Container calendar-db-1 Started")
         ->and(ServerLog::query()->where('type', 'docker-update')->count())->toBe(1)
-        ->and($ssh->getExecutedCommands())->toHaveCount(3)
+        // The action and the listing. The registry is asked by Vito.
+        ->and($ssh->getExecutedCommands())->toHaveCount(2)
         // The image that was outdated before is the registry's present one now.
         ->and($this->record->refresh()->updates['postgres:18']['state'])->toBe(DockerServer::CURRENT)
         ->and($this->record->checked_at->diffInSeconds(now()))->toBeLessThan(5);
@@ -374,4 +382,46 @@ test('a log that cannot be read says why instead of failing, and the script runs
     expect($run['status'])->toBe(0, $run['output'])
         ->and($run['calls'])->toContain('sudo -n docker logs --timestamps --tail 25 calendar-app-1')
         ->and($run['output'])->toContain("###dko:logs\n2026-12-13T10:00:00.000000000Z listening on port 3000");
+});
+
+test('a service whose image only exists on the server is left out of the pull, as compose gives up on the whole project otherwise', function (): void {
+    // What a real host answered to "compose pull" for a project with such an image:
+    // "Image desk-custom:v1 Error pull access denied for desk-custom, repository does not exist or may require 'docker login'"
+    $real = dkoRealRecord(Server::factory()->create(['user_id' => $this->user->id, 'project_id' => $this->server->project_id]), ['updates' => [
+        'desk-custom:v1' => dkoUpdate(DockerServer::LOCAL),
+        'postgres:16-alpine' => dkoUpdate(DockerServer::CURRENT),
+    ]]);
+    $operator = app(Operator::class);
+
+    expect($real->pullableServices('stack'))->toBe(['postgres'])
+        ->and($real->localServices('stack'))->toBe(['web'])
+        ->and($operator->script($real, 'project', 'stack', 'update'))
+        ->toContain("--project-directory '/home/deskexample/desk.example/stack' -f '/home/deskexample/desk.example/stack/docker-compose.yml'")
+        ->toContain("step pull compose pull \$BUILDABLE 'postgres'")
+        ->toContain('step up compose up -d')
+        // A project that was started with --env-file is called with it again.
+        ->and($operator->script($real, 'project', 'envproj', 'update'))
+        ->toContain("-f '/home/vito/dko-test/envproj/compose.yaml' --env-file '/home/vito/dko-test/envproj/custom.env'")
+        ->toContain("step pull compose pull \$BUILDABLE\n");
+
+    // A project of nothing but local images has nothing to pull.
+    $real->update(['updates' => ['desk-custom:v1' => dkoUpdate(DockerServer::LOCAL), 'postgres:16-alpine' => dkoUpdate(DockerServer::LOCAL)]]);
+
+    expect($real->canUpdate('stack'))->toBeFalse()
+        ->and($operator->script($real, 'project', 'stack', 'update'))->toBeNull()
+        ->and($operator->script($real, 'project', 'stack', 'restart'))->not->toBeNull();
+});
+
+test('a container that ends right after it was started makes the start a failed one, as a real one did', function (): void {
+    Notifier::shouldReceive('send')->once();
+    $server = Server::factory()->create(['user_id' => $this->user->id, 'project_id' => $this->server->project_id]);
+    dkoRealRecord($server);
+    // "docker start" was content, and the listing afterwards shows the container exited with code 3.
+    SSH::fake("###dko:step:start\nfailed-job\n\n###dko:end\n".dkoReal()['raw']);
+
+    $action = RunActionJob::start($server, 'container', 'failed-job', 'start');
+    (new RunActionJob($action->id))->handle(app(Operator::class));
+
+    expect($action->refresh())->status->toBe(DockerAction::FAILED)
+        ->and($action->log)->toContain('It does not run after this: its state is "exited", exit code 3.');
 });

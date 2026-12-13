@@ -135,12 +135,15 @@ class Operator
             return null;
         }
 
+        // All services, unless some have an image no registry knows: then only the others are named.
+        $services = $record->localServices($project) === [] ? '' : ' '.implode(' ', array_map('escapeshellarg', $record->pullableServices($project)));
+
         return [
             "compose() { {$compose} \"\$@\"; }",
             // Services that are built on the server have nothing to pull; newer versions of compose can skip them.
             'BUILDABLE=""',
             'if dk compose pull --help 2>/dev/null | grep -q -- --ignore-buildable; then BUILDABLE="--ignore-buildable"; fi',
-            'step pull compose pull $BUILDABLE',
+            'step pull compose pull $BUILDABLE'.$services,
             // With a failed pull the project stays as it runs.
             'if [ "$FAILED" = "0" ]; then step up compose up -d; fi',
             'if [ "$FAILED" = "0" ]; then step status compose ps -a; fi',
@@ -177,6 +180,14 @@ class Operator
             if ($ok && $gone !== []) {
                 $ok = false;
                 $log .= "\n".'Ran before and does not run now: '.implode(', ', $gone).'. Look at the log of the container.';
+            }
+
+            // "docker start" is content when the container was started, also when it ended at once.
+            $target = $action->scope === DockerAction::CONTAINER ? $record->container($action->target) : null;
+
+            if ($ok && $target !== null && ($target['state'] ?? '') !== 'running') {
+                $ok = false;
+                $log .= "\n".'It does not run after this: its state is "'.($target['state'] ?? 'unknown').'", exit code '.($target['exit_code'] ?? '?').'. Look at the log of the container.';
             }
 
             if ($action->action === 'update') {
