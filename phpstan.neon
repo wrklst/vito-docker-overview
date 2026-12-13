@@ -1,0 +1,15 @@
+# Static analysis for the plugin. It only resolves inside a VitoDeploy checkout, so run it from the Vito root
+# after copying the plugin to app/Vito/Plugins/Wrklst/VitoDockerOverview:
+#
+#   ./vendor/bin/phpstan analyse -c app/Vito/Plugins/Wrklst/VitoDockerOverview/phpstan.neon
+includes:
+    - %rootDir%/../../larastan/larastan/extension.neon
+
+parameters:
+    level: 6
+    paths:
+        - .
+    excludePaths:
+        - tests
+        - vendor (?)
+        - resources

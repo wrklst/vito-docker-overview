@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PLUGIN_PATH: app/Vito/Plugins/Wrklst/VitoDockerOverview
+
+jobs:
+  vito:
+    name: Tests, static analysis and code style (Vito ${{ matrix.vito-ref }})
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A tagged release, as installed on production instances.
+          - vito-ref: "4.3.0"
+            experimental: false
+          # The moving release branch: early warning for upstream changes.
+          - vito-ref: "4.x"
+            experimental: false
+
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: Checkout VitoDeploy
+        uses: actions/checkout@v4
+        with:
+          repository: vitodeploy/vito
+          ref: ${{ matrix.vito-ref }}
+          path: vito
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: ftp, intl, zip, sqlite3, pdo_sqlite
+          coverage: none
+
+      - name: Install VitoDeploy dependencies
+        working-directory: vito
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Install the plugin into VitoDeploy
+        run: |
+          mkdir -p "vito/${PLUGIN_PATH}"
+          rsync -a --exclude .git --exclude vendor plugin/ "vito/${PLUGIN_PATH}/"
+
+      - name: Rebuild Composer autoload files
+        working-directory: vito
+        run: composer dump-autoload --no-interaction
+
+      - name: Prepare the application
+        working-directory: vito
+        run: |
+          echo 'APP_KEY=' > .env # key:generate only fills in a line that is already there
+          php artisan key:generate --force
+          touch storage/database-test.sqlite
+
+      - name: Navigation script parses
+        run: node --check "plugin/resources/assets/navigation.js"
+
+      - name: Code style (Pint)
+        working-directory: vito
+        run: ./vendor/bin/pint "${PLUGIN_PATH}" --config "${PLUGIN_PATH}/pint.json" --test
+
+      - name: Static analysis (PHPStan)
+        working-directory: vito
+        run: ./vendor/bin/phpstan analyse -c "${PLUGIN_PATH}/phpstan.neon" --no-progress --memory-limit=1G
+
+      - name: Run tests
+        working-directory: vito
+        run: php artisan test "${PLUGIN_PATH}/tests"
+
+      # Vito caches its routes and configuration in production; the plugin has to work with that.
+      - name: Action forms, sign-in page and navigation script with cached routes and configuration
+        working-directory: vito
+        env:
+          CACHE_DRIVER: array
+          SESSION_DRIVER: array
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database-test.sqlite
+        run: |
+          php artisan config:cache
+          php artisan route:cache
+          php artisan tinker --execute "require '${PLUGIN_PATH}/bin/production-check.php';" | tee /dev/stderr | grep -q production-ok

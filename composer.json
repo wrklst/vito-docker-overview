@@ -1,0 +1,59 @@
+{
+    "$schema": "https://raw.githubusercontent.com/vitodeploy/plugins/main/schema/manifest.schema.json",
+    "name": "wrklst/vito-docker-overview",
+    "description": "See the Docker containers of all VitoDeploy servers, whether their images have updates, and restart or update them.",
+    "version": "0.1.0",
+    "type": "vito-plugin",
+    "license": "AGPL-3.0-only",
+    "keywords": [
+        "vitodeploy",
+        "vitodeploy-plugin",
+        "docker",
+        "docker-compose",
+        "updates"
+    ],
+    "authors": [
+        {
+            "name": "WrkLst",
+            "homepage": "https://github.com/wrklst"
+        }
+    ],
+    "require": {
+        "php": "^8.4"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.10"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\Vito\\Plugins\\Wrklst\\VitoDockerOverview\\": ""
+        },
+        "exclude-from-classmap": [
+            "/tests/"
+        ]
+    },
+    "scripts": {
+        "lint": "pint",
+        "lint:test": "pint --test"
+    },
+    "extra": {
+        "vito": {
+            "name": "Docker Overview",
+            "categories": [
+                "docker",
+                "monitoring"
+            ],
+            "homepage": "https://github.com/wrklst/vito-docker-overview",
+            "repository": "https://github.com/wrklst/vito-docker-overview",
+            "author": {
+                "name": "WrkLst",
+                "github": "wrklst"
+            },
+            "official": false,
+            "min_vito_version": "4.0.0"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

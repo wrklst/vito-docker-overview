@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Runs everything the GitHub workflow runs, locally, before anything is pushed.
+#
+# The plugin only resolves inside a VitoDeploy checkout. One is kept in .vito/ (ignored by git) and created on the
+# first run; set VITO_REF to test against another tag or branch, or VITO_PATH to use a checkout you already have.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REF="${VITO_REF:-4.3.0}"
+VITO="${VITO_PATH:-$ROOT/.vito/$REF}"
+PLUGIN_PATH="app/Vito/Plugins/Wrklst/VitoDockerOverview"
+
+if [ ! -d "$VITO/vendor" ]; then
+    echo "==> Setting up VitoDeploy $REF in $VITO (first run only)"
+    mkdir -p "$(dirname "$VITO")"
+    [ -d "$VITO/.git" ] || git clone --quiet --depth 1 --branch "$REF" https://github.com/vitodeploy/vito.git "$VITO"
+    (cd "$VITO" && composer install --prefer-dist --no-progress --no-interaction --quiet && touch storage/database-test.sqlite)
+fi
+
+echo "==> Installing the plugin into VitoDeploy $REF"
+mkdir -p "$VITO/$PLUGIN_PATH"
+rsync -a --delete --exclude .git --exclude .vito --exclude vendor "$ROOT/" "$VITO/$PLUGIN_PATH/"
+cd "$VITO"
+composer dump-autoload --no-interaction --quiet
+# key:generate only fills in a line that is already there
+grep -q '^APP_KEY=base64' .env 2>/dev/null || { echo 'APP_KEY=' >> .env; php artisan key:generate --force --quiet; }
+php artisan config:clear --quiet && php artisan route:clear --quiet
+
+echo "==> Navigation script"
+node --check "$PLUGIN_PATH/resources/assets/navigation.js"
+
+echo "==> Code style"
+./vendor/bin/pint "$PLUGIN_PATH" --config "$PLUGIN_PATH/pint.json" --test
+
+echo "==> Static analysis"
+./vendor/bin/phpstan analyse -c "$PLUGIN_PATH/phpstan.neon" --no-progress --memory-limit=1G
+
+echo "==> Tests"
+php artisan test "$PLUGIN_PATH/tests"
+
+echo "==> Action forms, sign-in page and navigation script with cached routes and configuration, as in production"
+trap 'php artisan route:clear --quiet; php artisan config:clear --quiet' EXIT
+CACHE_DRIVER=array SESSION_DRIVER=array DB_CONNECTION=sqlite DB_DATABASE=database-test.sqlite php artisan config:cache --quiet
+php artisan route:cache --quiet
+php artisan tinker --execute "require '$PLUGIN_PATH/bin/production-check.php';" | grep -q production-ok
+
+echo "==> All checks passed"
