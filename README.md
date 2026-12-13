@@ -76,7 +76,9 @@ an hour, also by later checks, and what was known about its images before stays,
 - **Logs** shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
   moment, with a refresh. Nothing of it is stored in Vito.
 
-Restart, stop and both project actions ask before they run. Actions run in Vito's queue; the page refreshes until
+Restart, stop and both project actions ask before they run. Actions of one server run one after the other, in the
+order they were asked for; one that waits says so. Different servers do not wait for each other. Actions run in
+Vito's queue; the page refreshes until
 they are done and shows the end of what the server said. They are written to the server's logs in Vito. After an
 action the server is listed again; a container that ran before and does not run afterwards makes it a failed action.
 

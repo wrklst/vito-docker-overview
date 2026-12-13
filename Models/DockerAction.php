@@ -44,13 +44,29 @@ class DockerAction extends Model
     protected $guarded = [];
 
     /**
-     * An action that was started and has not reported back. After twenty minutes it counts as lost, so a project
-     * cannot stay locked by a worker that died.
+     * An action that was asked for and has not reported back: it waits for its turn, or it runs. Actions of one
+     * server run one after the other. One that has been running for longer than it may take counts as lost, so a
+     * project cannot stay locked by a worker that died: an update may take an hour, anything else minutes.
      */
     public function isRunning(): bool
     {
-        return $this->status === self::RUNNING
-            && ($this->started_at === null || $this->started_at->gt(now()->subMinutes(20)));
+        if ($this->status !== self::RUNNING) {
+            return false;
+        }
+
+        if ($this->started_at === null) {
+            return $this->created_at === null || $this->created_at->gt(now()->subHours(6));
+        }
+
+        return $this->started_at->gt(now()->subMinutes($this->action === 'update' ? 70 : 20));
+    }
+
+    /**
+     * Whether the action still waits for another action on the same server to finish.
+     */
+    public function isWaiting(): bool
+    {
+        return $this->isRunning() && $this->started_at === null;
     }
 
     public function describe(): string

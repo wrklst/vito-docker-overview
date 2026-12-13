@@ -6,16 +6,21 @@ use App\Models\Server;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\Operator;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerAction;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
+use DateTimeInterface;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Support\Facades\Cache;
 
 class RunActionJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable;
 
-    public int $tries = 1;
+    /** Waiting for its turn puts the job back in the queue; that is not a failed attempt. */
+    public int $tries = 0;
+
+    public int $maxExceptions = 1;
 
     public int $timeout = 3600;
 
@@ -44,7 +49,8 @@ class RunActionJob implements ShouldQueue
             'target' => $target,
             'action' => $action,
             'status' => DockerAction::RUNNING,
-            'started_at' => now(),
+            // Set when its turn has come: until then it waits for the actions before it on the same server.
+            'started_at' => null,
         ]);
 
         self::dispatch($started->id);
@@ -84,7 +90,32 @@ class RunActionJob implements ShouldQueue
             return;
         }
 
-        $operator->run($server, $action);
+        // One action at a time on a server, in the order they were asked for: two updates at once would pull,
+        // stop and back up at the same moment, and routines that projects bring themselves expect to be alone.
+        $first = DockerAction::query()->where('server_id', $server->id)->where('status', DockerAction::RUNNING)->orderBy('id')->get()
+            ->first(fn (DockerAction $other): bool => $other->isRunning());
+        $lock = Cache::lock("docker-overview:server:{$server->id}", 3700);
+
+        if (($first !== null && $first->id !== $action->id) || ! $lock->get()) {
+            $this->release(15);
+
+            return;
+        }
+
+        try {
+            $action->update(['started_at' => now()]);
+            $operator->run($server, $action);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * How long an action may wait for its turn.
+     */
+    public function retryUntil(): DateTimeInterface
+    {
+        return now()->addHours(6);
     }
 
     public function failed(): void

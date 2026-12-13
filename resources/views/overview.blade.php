@@ -175,7 +175,7 @@
                             <span class="badge {{ $group['running'] === $count ? 'ok' : 'plain' }}">{{ $group['running'] }} of {{ $count }} running</span>
                             @if ($group['problems'] > 0) <span class="badge bad">{{ $group['problems'] }} {{ $group['problems'] === 1 ? 'needs' : 'need' }} a look</span> @endif
                             @if ($group['outdated'] !== []) <span class="badge warn">{{ count($group['outdated']) }} newer {{ Str::plural('image', count($group['outdated'])) }}</span> @endif
-                            @if ($did?->isRunning()) <span class="badge info">{{ $did->action === 'update' ? 'Updating…' : 'Restarting…' }}</span>
+                            @if ($did?->isRunning()) <span class="badge info">{{ $did->isWaiting() ? 'Waiting for its turn…' : ($did->action === 'update' ? 'Updating…' : 'Restarting…') }}</span>
                             @elseif ($did?->status === DockerAction::FAILED || ($did?->status === DockerAction::RUNNING)) <span class="badge bad">{{ $did->action === 'update' ? 'Update failed' : 'Restart failed' }}</span>
                             @endif
                             @if ($project)
@@ -219,7 +219,7 @@
                         <details class="group-log" @if ($did->status !== DockerAction::DONE) open @endif>
                             <summary class="muted" style="padding:6px 0">
                                 {{ $did->describe() }}:
-                                {{ $did->isRunning() ? 'running since '.$did->started_at?->diffForHumans(short: true) : ($did->status === DockerAction::DONE ? 'done' : 'failed') }}
+                                {{ $did->isRunning() ? ($did->isWaiting() ? 'waits until the action before it on this server is done' : 'running since '.$did->started_at?->diffForHumans(short: true)) : ($did->status === DockerAction::DONE ? 'done' : 'failed') }}
                                 @if ($did->finished_at) · {{ $did->finished_at->diffForHumans() }} @endif
                             </summary>
                             @if ($did->log) <pre>{{ $did->tail(40) }}</pre> @endif

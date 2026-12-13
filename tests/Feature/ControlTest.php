@@ -247,7 +247,7 @@ test('an update is run, written to the logs of the server, and the server is rea
     $this->post(Urls::project($this->server->id, 'calendar', 'update'))->assertRedirect(Urls::index());
     $action = DockerAction::query()->sole();
 
-    $this->get(Urls::index())->assertOk()->assertSee('Updating…')->assertSee('running since');
+    $this->get(Urls::index())->assertOk()->assertSee('Waiting for its turn…');
 
     // The server answers the update, in the words compose 5 used on a real host, and then the new listing.
     $ssh = SSH::fake("###dko:step:pull\n Image postgres:18 Pulling\n 6a1f Pulling fs layer\n 6a1f Downloading [=====>   ] 12MB/90MB\r 6a1f Pull complete\n Image postgres:18 Pulled\n###dko:step:up\n Container calendar-db-1 Recreate\n Container calendar-db-1 Recreated\n Container calendar-db-1 Starting\n Container calendar-db-1 Started\n\n###dko:end\n"
@@ -337,8 +337,9 @@ test('update all projects updates every project with a newer image except those 
 });
 
 test('an action that got lost does not lock the project for good', function (): void {
-    DockerAction::query()->create(['server_id' => $this->server->id, 'scope' => 'project', 'target' => 'calendar', 'action' => 'update', 'status' => DockerAction::RUNNING, 'started_at' => now()->subMinutes(30)]);
+    DockerAction::query()->create(['server_id' => $this->server->id, 'scope' => 'project', 'target' => 'calendar', 'action' => 'update', 'status' => DockerAction::RUNNING, 'started_at' => now()->subMinutes(80)]);
 
+    // An update may take an hour; after that it is lost.
     $this->get(Urls::index())->assertOk()->assertSee('Update failed')->assertDontSee('Updating…')->assertDontSee('http-equiv="refresh"', false);
 
     $this->post(Urls::project($this->server->id, 'calendar', 'update'));
@@ -434,4 +435,38 @@ test('a container that ends right after it was started makes the start a failed 
 
     expect($action->refresh())->status->toBe(DockerAction::FAILED)
         ->and($action->log)->toContain('It does not run after this: its state is "exited", exit code 3.');
+});
+
+test('actions on the same server run one after the other, in the order they were asked for', function (): void {
+    $this->post(Urls::project($this->server->id, 'calendar', 'update'))->assertRedirect();
+    $this->post(Urls::project($this->server->id, 'helpdesk', 'restart'))->assertRedirect();
+    [$first, $second] = DockerAction::query()->orderBy('id')->get()->all();
+
+    // Both are asked for; neither has started.
+    expect($first->isWaiting())->toBeTrue()->and($second->isWaiting())->toBeTrue();
+    $this->get(Urls::index())->assertOk()->assertSee('Waiting for its turn…');
+
+    // The worker picks the second one up first: it is not its turn, so nothing is sent to the server.
+    $ssh = SSH::fake("###dko:step:restart\n###dko:end\n".dkoListing());
+    (new RunActionJob($second->id))->handle(app(Operator::class));
+
+    expect($ssh->getExecutedCommands())->toBe([])
+        ->and($second->refresh())->status->toBe(DockerAction::RUNNING)->started_at->toBeNull();
+
+    (new RunActionJob($first->id))->handle(app(Operator::class));
+    expect($first->refresh())->status->not->toBe(DockerAction::RUNNING)->started_at->not->toBeNull();
+
+    // Now it is.
+    (new RunActionJob($second->id))->handle(app(Operator::class));
+    expect($second->refresh())->status->toBe(DockerAction::DONE)->started_at->not->toBeNull();
+
+    // Another server does not wait for this one.
+    $other = Server::factory()->create(['user_id' => $this->user->id, 'project_id' => $this->server->project_id]);
+    dkoRecord($other);
+    $busy = RunActionJob::start($this->server, DockerAction::PROJECT, 'calendar', 'restart');
+    $elsewhere = RunActionJob::start($other, DockerAction::PROJECT, 'calendar', 'restart');
+    SSH::fake("###dko:step:restart\n###dko:end\n".dkoListing());
+    (new RunActionJob($elsewhere->id))->handle(app(Operator::class));
+
+    expect($elsewhere->refresh()->status)->toBe(DockerAction::DONE)->and($busy->refresh()->started_at)->toBeNull();
 });

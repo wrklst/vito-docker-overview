@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Actions on one server run one after the other, in the order they were asked for, whatever the number of queue
+  workers. Two updates at the same time on one server made the second fail where a project brings a routine of its
+  own that expects to be alone, and would have pulled, stopped and backed up at the same moment otherwise. An
+  action that waits is shown as "Waiting for its turn…". Servers do not wait for each other.
+- A running update is no longer taken for lost after twenty minutes; it may take up to an hour.
+
 ## 0.2.0
 
 - **Pull and up follows an update routine** instead of pulling and bringing up at once: the new images are pulled
