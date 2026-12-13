@@ -110,7 +110,8 @@ class ApiController extends Controller
     public function logs(Request $request, Operator $operator, Project $project, Server $server, string $name): JsonResponse
     {
         $this->prepare($project, $server);
-        $this->authorize('view', [$server]);
+        // Logs can hold what only the people who run the server should read.
+        $this->authorize('manage', [$server]);
 
         $record = DockerServer::query()->where('server_id', $server->id)->first();
         abort_if($record === null || ! Shell::validName($name) || $record->container($name) === null, 404, 'The last listing of the server has no container of that name.');

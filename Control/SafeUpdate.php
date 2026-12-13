@@ -89,6 +89,24 @@ class SafeUpdate
             done
             return 0
         }
+        # Where the backups go. The project directory may belong to the user of a site, and what is written and
+        # removed here is written and removed as root: so only into a real directory of root, never through a link
+        # somebody put in its place.
+        rooted() {
+            root test -d "\$1" && ! root test -L "\$1" && [ "\$(root stat -c '%U' "\$1")" = "root" ] || return 1
+            case "\$(root stat -c '%A' "\$1")" in ?????w*|????????w*) return 1 ;; esac
+        }
+        backup_place() {
+            local dir
+            for dir in "\$DIR/.vito" "\$DIR/.vito/backups"; do
+                if root test -e "\$dir" || root test -L "\$dir"; then
+                    rooted "\$dir" || { echo "\$dir is not a directory that belongs to root alone, so no backup is written there."; return 1; }
+                else
+                    root install -d -o root -g root -m 755 "\$dir" || return 1
+                fi
+            done
+            root chmod 700 "\$DIR/.vito/backups" && root install -d -o root -g root -m 700 "\$BACKUP" "\$BACKUP/compose"
+        }
         hook() { root env VITO_PROJECT="\$PROJECT" VITO_PROJECT_DIR="\$DIR" VITO_BACKUP_DIR="\$BACKUP" "\$DIR/.vito/\$1"; }
 
         # Until every container that ran before runs, none restarts and every health check is healthy.
@@ -165,6 +183,8 @@ class SafeUpdate
             for rel in \$(root sh -c "cd '\$BACKUP/binds' 2>/dev/null && find . -mindepth 1 -maxdepth 6 -type d" | sed 's#^\\./##'); do
                 # Only the directories that were copied themselves, not what lies inside them.
                 root test -d "\$DIR/\$rel" && binds | grep -qxF "\$rel" || continue
+                # Not through a link somebody put in the place of the directory since it was copied.
+                if root test -L "\$DIR/\$rel"; then echo "\$rel is a link now and is not written to. Its copy is in \$BACKUP/binds/\$rel."; RESTORED=0; continue; fi
                 root rsync -a --delete "\$BACKUP/binds/\$rel/" "\$DIR/\$rel/" 2>/dev/null || { root sh -c "rm -rf '\$DIR/\$rel' && cp -a '\$BACKUP/binds/\$rel' '\$DIR/\$rel'"; }
                 echo "\$rel restored"
             done
@@ -232,11 +252,11 @@ class SafeUpdate
             if [ \${#SERVING[@]} -gt 0 ]; then dk stop -t 60 "\${SERVING[@]}" > /dev/null 2>&1 || true; echo "stopped: \${SERVING[*]}"; fi
 
             say "backup"
-            root mkdir -p "\$BACKUP/compose" && root chmod 700 "\$DIR/.vito/backups" "\$BACKUP"
+            PLACED=1; backup_place || PLACED=0
             for file in \$(compose config --no-interpolate > /dev/null 2>&1; dk inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "\${ALL[0]}" 2>/dev/null | tr ',' ' '); do
-                case "\$file" in "\$DIR"/*) root cp -a "\$file" "\$BACKUP/compose/\$(basename "\$file")" ;; esac
+                case "\$file" in "\$DIR"/*) [ "\$PLACED" = "1" ] && root cp -a "\$file" "\$BACKUP/compose/\$(basename "\$file")" ;; esac
             done
-            if ! dump_databases || ! copy_binds; then
+            if [ "\$PLACED" = "0" ] || ! dump_databases || ! copy_binds; then
                 echo "The backup failed, so nothing was changed. The application is started again as it was."
                 if [ \${#SERVING[@]} -gt 0 ]; then dk start "\${SERVING[@]}" > /dev/null 2>&1; fi
                 while read -r tag reference; do [ -n "\$tag" ] && dk tag "\$tag" "\$reference" 2>/dev/null; done < "\$WORK/previous"
@@ -271,7 +291,7 @@ class SafeUpdate
             # 8. The images of before, and the backups of updates long past.
             say "clean up"
             while read -r tag reference; do [ -n "\$tag" ] && dk rmi "\$tag" > /dev/null 2>&1 && echo "the previous image of \$reference is removed"; done < "\$WORK/previous"
-            root sh -c "ls -1dt '\$DIR'/.vito/backups/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf"
+            if rooted "\$DIR/.vito" && rooted "\$DIR/.vito/backups"; then root sh -c "ls -1dt '\$DIR'/.vito/backups/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf"; fi
             echo "The backup of before this update is kept in \$BACKUP."
         }
 

@@ -424,3 +424,19 @@ test('the project is notified about images that became outdated since the last c
     $answers['postgres:18'] = DKO_NEWER_DIGEST;
     app(UpdateChecker::class)->check($this->server, $record->refresh());
 });
+
+test('a public name that leads to an address inside a network is not asked', function (): void {
+    Http::fake();
+    $record = dkoRecord($this->server, [], [
+        'containers' => [dkoContainer('one', 'inside.example.com/team/app:1.2.0')],
+        'images' => [dkoImage('inside.example.com/team/app:1.2.0', ['inside.example.com/team/app@'.DKO_REDIS_DIGEST])],
+        'ps' => [],
+    ]);
+    SSH::fake("###dko:no_buildx\n###dko:end\n");
+
+    $record = app(UpdateChecker::class)->check($this->server, $record)->refresh();
+
+    Http::assertNothingSent();
+    expect($record->updates['inside.example.com/team/app:1.2.0'])->state->toBe(DockerServer::UNKNOWN)
+        ->and($record->updates['inside.example.com/team/app:1.2.0']['reason'])->toContain('leads to an address that is not public');
+});

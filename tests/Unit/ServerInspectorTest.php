@@ -408,3 +408,17 @@ test('when docker stats fails on the server the containers are still listed, wit
         ->and($attributes['containers'])->toHaveCount(7)
         ->and($attributes['warnings'])->toBe(['CPU and memory could not be read: Error response from daemon: stats are not available']);
 });
+
+test('the environment of containers, where passwords live, is not in what is kept of a listing', function (): void {
+    $real = dkoReal();
+
+    // The real listing holds the password of a database, as docker inspect prints the environment.
+    expect($real['raw'])->toContain('POSTGRES_PASSWORD=');
+
+    $password = (string) collect($real['containers'])->flatMap(fn (array $container): array => (array) data_get($container, 'Config.Env', []))
+        ->first(fn (string $entry): bool => str_starts_with($entry, 'POSTGRES_PASSWORD='));
+    $kept = json_encode((new ServerInspector)->parse($real['raw']), JSON_THROW_ON_ERROR);
+
+    expect($password)->not->toBe('')
+        ->and($kept)->not->toContain('POSTGRES_PASSWORD')->not->toContain($password)->not->toContain('"Env"')->not->toContain('"Cmd"')->not->toContain('Entrypoint');
+});

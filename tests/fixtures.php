@@ -15,7 +15,11 @@ use App\Models\Server;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\Shell;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Inspector\ServerInspector;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Updates\Registry;
 use Illuminate\Support\Facades\File;
+
+// No test looks a name up in DNS. One name leads into a private network.
+Registry::$resolver = static fn (string $name): array => $name === 'inside.example.com' ? ['10.0.0.5'] : ['93.184.216.34'];
 
 const DKO_CALENDAR_DIGEST = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
 const DKO_NEWER_DIGEST = 'sha256:9999999999999999999999999999999999999999999999999999999999999999';

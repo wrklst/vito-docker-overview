@@ -119,11 +119,13 @@ test('actions take write access to the project, reading does not', function (): 
     $member->update(['current_project_id' => $this->server->project_id]);
     $this->actingAs($member);
 
-    $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertSee('Logs')
+    $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertDontSee('>Logs</a>', false)
         ->assertDontSee('Restart all')->assertDontSee('>Pull and up</button>', false)->assertDontSee('data-confirm', false)->assertDontSee('Update all projects (')->assertDontSee('aria-pressed', false);
 
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'restart'))->assertForbidden();
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'stop'))->assertForbidden();
+    // What a container writes can hold secrets, so its log takes what an action takes.
+    $this->get(Urls::logs($this->server->id, 'calendar-app-1'))->assertForbidden();
     $this->post(Urls::project($this->server->id, 'calendar', 'restart'))->assertForbidden();
     $this->post(Urls::project($this->server->id, 'calendar', 'update'))->assertForbidden();
     $this->post(Urls::project($this->server->id, 'calendar', 'bulk'), ['exclude' => 1])->assertForbidden();
@@ -173,6 +175,10 @@ test('an update follows a routine: new images first, a checked backup, then the 
         ->toContain('The backup failed, so nothing was changed.')
         ->toContain('dropdb -U "${POSTGRES_USER:-postgres}" --force "$DB"')
         ->toContain('vito-rollback/$PROJECT-$service:$TS')
+        // Backups are written and old ones removed as root, inside a directory that may belong to the user of a
+        // site: only into a real directory of root, never through a link.
+        ->toContain('rooted "$dir" || { echo "$dir is not a directory that belongs to root alone')
+        ->toContain('is a link now and is not written to')
         // What a project brings itself is run as root, so only when nobody but root can change it.
         ->toContain('trusted "$DIR/.vito/update"')->toContain('have to belong to root')
         ->and($order)->toBe(collect($order)->sort()->values()->all())

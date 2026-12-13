@@ -188,7 +188,9 @@ class OverviewController extends Controller
     {
         app(SchemaManager::class)->ensureInstalled();
 
-        $server = $this->accessibleServers($request)->findOrFail($server);
+        // What a container writes can hold what nobody but the people who run the server should read: addresses,
+        // tokens in URLs, data of customers. So the log takes what an action takes.
+        $server = $this->manageableServer($request, $server);
         $record = DockerServer::query()->where('server_id', $server->id)->first();
 
         abort_if($record === null || ! Shell::validName($name) || $record->container($name) === null, 404);

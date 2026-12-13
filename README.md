@@ -73,7 +73,7 @@ an hour, also by later checks, and what was known about its images before stays,
   from, as it records them in the labels of its containers.
 - **Update all projects** runs "Pull and up" for every project that has a newer image waiting. Each project has a
   switch, "Included" or "Manual only"; a project that is manual only is left alone by it.
-- **Logs** shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
+- **Logs** (for those who may manage the server) shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
   moment, with a refresh. Nothing of it is stored in Vito.
 
 Restart, stop and both project actions ask before they run. Actions of one server run one after the other, in the
@@ -269,9 +269,43 @@ from the Features of every server. Set `vito_navigation` to `false` to leave Vit
 ## Who can see what
 
 The overview shows the servers of all projects the signed-in user is a member of, with any role: listing containers
-and reading their logs only reads, as Vito's own server logs do. Servers of other projects are neither shown nor can
-they be checked. Restart, stop, start, "Pull and up" and the switch for bulk updates take the role owner or admin in
-the project of the server.
+only reads. Servers of other projects are neither shown nor can they be checked. Restart, stop, start, "Pull and
+up", the switch for bulk updates and the log of a container take the role owner or admin in the project of the
+server.
+
+## Security
+
+What the plugin does on your behalf, and where its limits are.
+
+- **Who may do what.** Reading the overview takes membership of the project the server belongs to. Restart, stop,
+  start, "Pull and up" and the log of a container take what Vito asks for managing the server (owner or admin). The
+  API uses Vito's own tokens: `read` for the listing and the checks, `write` for actions, and the log additionally
+  needs a user who may manage the server. Forms carry Vito's CSRF token.
+- **What goes into a command.** Only names of containers and projects that the last listing of that server
+  returned, and only if they consist of letters, digits, `_`, `.` and `-`. Paths come from the labels compose wrote,
+  must not hold quotes, `$`, backticks, backslashes or control characters, and are quoted. Image names are checked
+  the same way before a registry or the server is asked about them.
+- **What runs as root.** Docker itself, where the SSH user has to use sudo, and the routine of an update: dumps,
+  copies, and the files `.vito/update`, `.vito/migrate` and `.vito/check` of a project. Those files are refused
+  unless they and `.vito` belong to root and nobody else can write them. Backups are only written into, and old
+  ones only removed from, a `.vito/backups` that is a real directory of root; a link in its place ends the update
+  before anything changes. A mounted directory that has become a link is not written to when data is restored.
+- **What that does not change.** Whoever can write the compose file of a project can have any container started
+  the next time someone restarts or updates it, and a container can be given the whole machine. That is how
+  Docker works and no plugin can take it away: let the compose files of a project belong to people you would
+  give root on that server, or to root.
+- **Secrets.** `docker inspect` answers with the environment of the containers. It is dropped when the answer is
+  read and is neither stored nor logged; a test holds that. The log of a container is read on request and not
+  stored. When an update fails, the last lines its containers wrote are kept with the action, so that one can see
+  why; they are visible to everyone who can see the overview of that server.
+- **Registries.** Vito asks public registries without signing in and follows no redirects. It never asks
+  `localhost`, an IP address, a name without a dot, or a name that resolves to a private, loopback, link-local or
+  reserved address; a token is only fetched from a public HTTPS address. That keeps the name of an image from
+  pointing Vito at a service on its own network. (The check and the request are two lookups; a name that changes
+  its address between them is not caught.)
+- **The script in Vito's pages.** The navigation entry is a static file from this repository, added to Vito's HTML.
+  It reads two numbers from the plugin and writes no data into the page as HTML. Set `vito_navigation` to `false`
+  to leave Vito's pages untouched.
 
 ## Limitations
 

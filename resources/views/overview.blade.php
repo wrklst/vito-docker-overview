@@ -271,8 +271,8 @@
                                     @if ($container['newest']) <span class="badge info" title="A newer version tag of the same kind exists at the registry. Changing the tag in the compose file is your decision.">{{ $container['newest'] }} available</span> @endif
                                 </span>
                                 <span class="rowtools">
-                                    <a class="btn btn-small" href="{{ Urls::logs($server->id, $name, $keep) }}" aria-label="Log of {{ $name }}">Logs</a>
                                     @if ($row['canManage'])
+                                        <a class="btn btn-small" href="{{ Urls::logs($server->id, $name, $keep) }}" aria-label="Log of {{ $name }}">Logs</a>
                                         <form method="POST" action="{{ Urls::container($server->id, $name, 'restart', $back) }}" data-confirm="{{ "Restart {$name} on {$server->name}?" }}">
                                             @csrf
                                             <button class="btn btn-small" type="submit" @disabled($container['busy']) aria-label="Restart {{ $name }}">Restart</button>
@@ -340,8 +340,8 @@
                                     </dl>
                                 </div>
                                 <div class="tools">
-                                    <a class="btn btn-small" href="{{ Urls::logs($server->id, $name, $keep) }}">Show log</a>
                                     @if ($row['canManage'])
+                                        <a class="btn btn-small" href="{{ Urls::logs($server->id, $name, $keep) }}">Show log</a>
                                         @if ($container['state'] === 'running' || $container['state'] === 'restarting')
                                             <form method="POST" action="{{ Urls::container($server->id, $name, 'restart', $back) }}" data-confirm="{{ "Restart {$name} on {$server->name}?" }}">
                                                 @csrf

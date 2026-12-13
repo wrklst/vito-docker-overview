@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+Hardening after a review of the plugin's security.
+
+- Backups of an update are only written into, and old ones only removed from, a `.vito/backups` that is a real
+  directory of root. A project directory can belong to the user of a site; a link put in the place of `.vito` would
+  have had root write and delete elsewhere. Such an update now ends before anything changes. A mounted directory
+  that has become a link is not written to when data is restored.
+- The log of a container can only be read by those who may manage the server, in the page and in the API. Until now
+  every member of the project could.
+- Vito no longer asks a registry whose public name resolves to a private, loopback, link-local or reserved address.
+- README: a section on security.
+
 ## 0.2.1
 
 - Actions on one server run one after the other, in the order they were asked for, whatever the number of queue

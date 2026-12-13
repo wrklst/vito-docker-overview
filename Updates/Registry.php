@@ -27,6 +27,13 @@ class Registry
     private const string MANIFESTS = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, '
         .'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json';
 
+    /**
+     * How the addresses of a host are looked up; tests say what a name leads to.
+     *
+     * @var (callable(string): list<string>)|null
+     */
+    public static $resolver = null;
+
     /** @var array<string, string> */
     private array $tokens = [];
 
@@ -185,6 +192,7 @@ class Registry
     private function send(string $host, callable $call): Response
     {
         $this->leaveAlone($host);
+        $this->refuseInternal($host);
 
         try {
             $response = $call(Http::timeout(max(2, (int) config('docker-overview.registry_timeout', 10)))
@@ -205,6 +213,22 @@ class Registry
         }
 
         return $response;
+    }
+
+    /**
+     * A public name can lead to an address that is not public: the name of an image comes from a container on a
+     * server, and whoever starts containers there could point Vito at a service on Vito's own network that way.
+     * So a name that resolves to a private, loopback, link-local or reserved address is not asked.
+     */
+    private function refuseInternal(string $host): void
+    {
+        $name = (string) preg_replace('/:\d+\z/', '', $host);
+
+        foreach ((self::$resolver ?? static fn (string $name): array => rescue(fn () => gethostbynamel($name) ?: [], [], report: false))($name) as $address) {
+            if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                throw new RegistryException("The registry {$name} leads to an address that is not public, so Vito does not ask it.", RegistryException::NOT_ASKED);
+            }
+        }
     }
 
     /**
