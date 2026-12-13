@@ -10,8 +10,9 @@ The first version.
 - An entry **Docker** in Vito's main navigation, with the number of projects that have a newer image waiting, and an
   entry **Docker** in the menu of every server. Both open the overview inside Vito's layout.
 - Updates: whether the registry has a newer image for the tag a container names (by digest, nothing is pulled),
-  and whether newer version tags of the same kind exist ("4.21.0 available"). Images built on the server are shown
-  as local images. Whatever a registry does not answer is "unknown", with the reason.
+  and whether newer version tags of the same kind exist ("4.21.0 available"). Vito asks public registries itself;
+  the server is asked for private images. Images no registry knows are shown as local images. Whatever a registry
+  does not answer is "unknown", with the reason, and a registry that limits requests is left alone for a while.
 - Control: restart, stop and start a container; restart a compose project, or pull its images and bring it up again;
   **Update all projects** for every project with a newer image, with projects that can be left out of it. Actions
   run in the queue, are written to the server's logs, and the page shows their progress and the end of their output.

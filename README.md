@@ -36,11 +36,12 @@ Checks only read. Nothing on a server changes until someone uses one of the butt
 Two different things are told apart.
 
 **A newer image for the same tag.** `postgres:18` today is not the image it was a month ago. Docker records the
-digest an image was pulled with; the plugin compares it with the digest the registry has for the tag now. The server
-asks its registry itself (`docker buildx imagetools inspect`), so private images work where the server is signed in.
-Nothing is pulled. For images of several architectures the digest of the index is compared, which is the one Docker
-records. Where the server has no buildx, or its question fails, Vito asks the registry without signing in. The state
-is "Newer image", "Current" or "Unknown" with the reason. **Pull and up** of the project installs a newer image.
+digest an image was pulled with; the plugin compares it with the digest the registry has for the tag now. Vito asks
+the registry itself, with one HEAD request and without signing in, which works for every public image. Where the
+registry refuses Vito (a private image) or Vito may not ask it (a registry on the server's own network), the server
+asks with the sign-in it has (`docker buildx imagetools inspect --raw`). Nothing is pulled. For images of several
+architectures the digest of the index is compared, which is the one Docker records. The state is "Newer image",
+"Current" or "Unknown" with the reason. **Pull and up** of the project installs a newer image.
 
 **A newer version.** Where a tag is a version (`v4.20.3`, `2.7.1`, `18`, `8-alpine`, `v6.2.0-arm`), the tags of the
 registry are searched for newer ones of the same kind: the same prefix, the same suffix and as many numbers. They
@@ -51,12 +52,16 @@ change the tag in the compose file on the server, then use "Pull and up".
   comparison of digests finds that.
 - Tags such as `latest`, `stable` or `main` are no versions; for them only the digest is compared.
 - An image that was built on the server, or loaded from a file, is a **local image**: no registry knows it. Its
-  labels and the date it was built are shown instead.
+  labels and the date it was built are shown instead. Whether Docker recorded a digest for an image does not tell:
+  with the containerd image store an image built on the server has one, too. So an image counts as local when
+  Docker recorded none, or when the registry and the server's own question both say nobody has it. A private image
+  on a server that is not signed in to its registry looks the same and is shown as local as well.
 - A container that names its image by digest is **pinned**.
 
 What the registries said is stored with its time. The hourly listing asks them again when their answer is older
-than a day; "Check" and "Check all now" always ask. A registry that fails or limits requests leaves the state
-"Unknown" and says why; it never breaks the page.
+than a day; "Check" and "Check all now" always ask. A registry that fails leaves the state "Unknown" and says why;
+it never breaks the page. A registry that limits requests (HTTP 429) is left alone until the time it names, or for
+an hour, also by later checks, and what was known about its images before stays, marked with its time.
 
 ## Control
 
@@ -84,8 +89,8 @@ runs no `down`, no `prune` and no `up --remove-orphans`.
   `sudo -n docker` is used, which needs sudo without a password, as Vito's own user has it.
 - For "Pull and up": the compose plugin (`docker compose`), and compose files that still are where the project was
   started from.
-- For the comparison of digests on the server: `docker buildx`, which Docker's own packages install. Without it
-  Vito asks public registries itself.
+- For private images and registries on the server's own network: `docker buildx` on the server, which Docker's own
+  packages install. Public images need nothing on the server; Vito asks their registries itself.
 
 ## Installation
 
@@ -111,21 +116,25 @@ docker version --format '{{.Server.Version}}'
 docker compose version --short
 docker ps -a --no-trunc --format '{{json .}}'
 docker ps -aq --no-trunc
-docker inspect --format '<chosen fields as JSON>' <ids>
+docker inspect <ids>
 docker inspect --format '{{.Image}}' <ids>
-docker image inspect --format '<chosen fields as JSON>' <image ids>
+docker image inspect <image ids>
 docker stats --no-stream --no-trunc --format '{{json .}}'
 docker system df --format '{{json .}}'
 ```
 
-`docker inspect` is asked for chosen fields only: name, image, labels, state, health, restart policy, ports. The
-environment of a container, where passwords live, is never asked for and never leaves the server.
+`docker inspect` answers with everything it knows, and Vito picks the fields it shows: name, image, labels, state,
+health, restart policy, ports. (Asking Docker for chosen fields only turned out not to be reliable: on current
+Docker a container without a health check or an image without labels made the whole answer fail.) The answer
+includes the environment of the containers, where passwords live. It travels to Vito over the SSH connection, is
+dropped when the answer is read, and is neither stored nor written to Vito's logs. What a command printed as an
+error is shown as the reason why a server could not be read.
 
-The question for updates, once a day and on "Check", per image that came from a registry:
+The question for updates, once a day and on "Check", only for images whose registry refused Vito or is not public:
 
 ```sh
 docker buildx version
-docker buildx imagetools inspect <image> --format '{{json .Manifest}}'
+docker buildx imagetools inspect --raw <image>    # its checksum is the digest
 ```
 
 The actions:
@@ -151,7 +160,8 @@ With `registry_lookups` on, Vito's own machine sends requests without signing in
 
 - `https://hub.docker.com/v2/repositories/<namespace>/<repository>/tags` for the tags of images on Docker Hub,
 - `https://<registry>/v2/<repository>/tags/list` for the tags of images elsewhere, such as `ghcr.io`,
-- `https://<registry>/v2/<repository>/manifests/<tag>` (HEAD) for a digest the server could not tell,
+- `https://<registry>/v2/<repository>/manifests/<tag>` (HEAD) for the digest of a tag; Docker Hub does not count
+  these against its limit on pulls,
 - the address a registry names for an anonymous token, if it is a public HTTPS address.
 
 Registries on `localhost`, on an IP address or on a name without a dot are never asked from Vito.
@@ -232,7 +242,13 @@ bin/ci                  # against Vito 4.3.0
 VITO_REF=4.x bin/ci     # against the moving release branch
 ```
 
-The tests need no Docker: the scripts of the plugin are run against stand-ins for `docker` and `sudo`.
+The tests need no Docker: the scripts of the plugin are run against stand-ins for `docker` and `sudo`, and the
+listing they read was captured from a real host.
+
+Version 0.1.0 was also run by hand against a real server (Docker 29.10, Compose 5.8, Ubuntu 26.04, arm64), as a
+user with sudo and as a user in the `docker` group, and against Docker Hub and ghcr.io: the listing, every state
+of the update check, restart, stop and start, restart of a project, "Pull and up" and the logs. Not run against a
+real server yet: the actions through Vito's own queue worker and from the browser, and older Docker versions.
 
 ## License
 
