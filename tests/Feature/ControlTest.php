@@ -153,32 +153,42 @@ test('the owner sees the actions, each disruptive one with a question first', fu
         ->not->toContain('/projects//');
 });
 
-test('pull and up runs compose with the files the project was started from, and never removes anything', function (): void {
+test('an update follows a routine: new images first, a checked backup, then the change, and a way back for images and data', function (): void {
     $operator = app(Operator::class);
     $script = $operator->script($this->record, 'project', 'helpdesk', 'update');
 
-    expect($script)
-        ->toContain("dk compose -p 'helpdesk' --project-directory '/srv/helpdesk' -f '/srv/helpdesk/compose.yml' -f '/srv/helpdesk/compose.override.yml'")
-        ->toContain('step pull compose pull $BUILDABLE')
-        ->toContain('step up compose up -d')
-        ->and(dkoRemoves($script))->toBeFalse()
+    $file = tempnam(sys_get_temp_dir(), 'dko');
+    file_put_contents($file, 'set -e; '.$script);
+    exec('bash -n '.escapeshellarg($file).' 2>&1', $lines, $status);
+    unlink($file);
+
+    $order = array_map(fn (string $step): int|false => strrpos($script, $step), ['say "pull"', 'say "stop"', 'say "backup"', 'CHANGED_DATA=1', 'say "up"', 'say "verify"', 'say "clean up"']);
+
+    expect($status)->toBe(0, implode("\n", $lines))
+        ->and($script)->toContain("dk compose -p 'helpdesk' --project-directory '/srv/helpdesk' -f '/srv/helpdesk/compose.yml' -f '/srv/helpdesk/compose.override.yml'")
+        ->toContain("PROJECT='helpdesk'; DIR='/srv/helpdesk'")
+        // Only what serves the application is stopped for the backup; what ran before has to run afterwards.
+        ->toContain("SERVING=\"'helpdesk-rails-1'\"")->toContain("BEFORE=\"'helpdesk-rails-1'\"")
+        ->toContain('pg_dump -U "${POSTGRES_USER:-postgres}" -Fc "$DB"')
+        ->toContain('The backup failed, so nothing was changed.')
+        ->toContain('dropdb -U "${POSTGRES_USER:-postgres}" --force "$DB"')
+        ->toContain('vito-rollback/$PROJECT-$service:$TS')
+        // What a project brings itself is run as root, so only when nobody but root can change it.
+        ->toContain('trusted "$DIR/.vito/update"')->toContain('have to belong to root')
+        ->and($order)->toBe(collect($order)->sort()->values()->all())
+        ->and(in_array(false, $order, true))->toBeFalse()
+        // Volumes and containers are never removed, and nothing is pruned.
+        ->and(preg_match('/\b(prune|down|kill)\b|--(remove-orphans|volumes|rmi|force-recreate)\b|volume rm/', $script))->toBe(0)
         ->and(dkoRemoves($operator->script($this->record, 'project', 'calendar', 'restart')))->toBeFalse()
         ->and(dkoRemoves($operator->script($this->record, 'container', 'calendar-app-1', 'stop')))->toBeFalse()
         ->and(dkoRemoves('docker compose down -v'))->toBeTrue()
         ->and(dkoRemoves('docker system prune'))->toBeTrue();
 
-    $stubs = dkoStubs();
-    $run = dkoRun($script, $stubs, ['DKO_NEEDS_ROOT' => '1']);
-    [$ok, $log] = $operator->parse($run['output']);
-    dkoCleanUp($stubs);
+    // Databases keep running while the application is stopped and they are dumped.
+    $calendar = $operator->script($this->record, 'project', 'calendar', 'update');
 
-    expect($run['status'])->toBe(0, $run['output'])
-        ->and($ok)->toBeTrue()
-        ->and($log)->toContain('— pull')->toContain('Pulled')->toContain('— up')->toContain('Started')->toContain('— status')
-        // Docker did not answer the user here, so everything went through sudo, in this order.
-        ->and($run['calls'])->toContain('sudo -n docker compose -p helpdesk --project-directory /srv/helpdesk -f /srv/helpdesk/compose.yml -f /srv/helpdesk/compose.override.yml pull --ignore-buildable')
-        ->and(strpos($run['calls'], ' pull --ignore-buildable'))->toBeLessThan(strpos($run['calls'], ' up -d'))
-        ->and(dkoRemoves($run['calls']))->toBeFalse();
+    expect($calendar)->toContain("SERVING=\"'calendar-app-1'\"")->toContain("DATABASES=\"'calendar-db-1'\"")
+        ->toContain("BEFORE=\"'calendar-app-1' 'calendar-db-1' 'calendar-redis-1'\"");
 });
 
 test('when the pull fails the project stays as it runs', function (): void {
@@ -190,7 +200,7 @@ test('when the pull fails the project stays as it runs', function (): void {
     expect($run['status'])->toBe(0, $run['output'])
         ->and($ok)->toBeFalse()
         ->and($log)->toContain('toomanyrequests')->toContain('✗ pull failed.')
-        ->and($run['calls'])->toContain(' pull')->not->toContain(' up -d');
+        ->and($run['calls'])->toContain(' pull')->not->toContain(' up -d')->not->toContain('docker stop');
 });
 
 test('restart, stop and start of a container and the restart of a project run against docker', function (): void {
@@ -246,7 +256,7 @@ test('an update is run, written to the logs of the server, and the server is rea
     (new RunActionJob($action->id))->handle(app(Operator::class));
 
     $ssh->assertExecutedContains("compose -p 'calendar' --project-directory '/srv/calendar' -f '/srv/calendar/docker-compose.yml'");
-    $ssh->assertExecutedContains('step up compose up -d');
+    $ssh->assertExecutedContains('compose up -d 2>&1 | tail -n 40');
 
     expect($action->refresh())
         ->status->toBe(DockerAction::DONE)
@@ -397,12 +407,12 @@ test('a service whose image only exists on the server is left out of the pull, a
         ->and($real->localServices('stack'))->toBe(['web'])
         ->and($operator->script($real, 'project', 'stack', 'update'))
         ->toContain("--project-directory '/home/deskexample/desk.example/stack' -f '/home/deskexample/desk.example/stack/docker-compose.yml'")
-        ->toContain("step pull compose pull \$BUILDABLE 'postgres'")
-        ->toContain('step up compose up -d')
+        ->toContain("compose pull \$BUILDABLE 'postgres' 2>&1")
+        ->toContain('compose up -d 2>&1 | tail -n 40')
         // A project that was started with --env-file is called with it again.
         ->and($operator->script($real, 'project', 'envproj', 'update'))
         ->toContain("-f '/home/vito/dko-test/envproj/compose.yaml' --env-file '/home/vito/dko-test/envproj/custom.env'")
-        ->toContain("step pull compose pull \$BUILDABLE\n");
+        ->toContain('compose pull $BUILDABLE 2>&1');
 
     // A project of nothing but local images has nothing to pull.
     $real->update(['updates' => ['desk-custom:v1' => dkoUpdate(DockerServer::LOCAL), 'postgres:16-alpine' => dkoUpdate(DockerServer::LOCAL)]]);

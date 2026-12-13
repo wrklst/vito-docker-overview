@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+- **Pull and up follows an update routine** instead of pulling and bringing up at once: the new images are pulled
+  while the project runs; then the application is stopped, its PostgreSQL, MySQL and MariaDB databases are dumped
+  and the dumps checked, mounted directories of the project and its compose files are copied; then the project is
+  brought up and has to be running and healthy. If it is not, the previous images, the databases and the copied
+  directories are put back and the project is started as it was.
+- A project can bring `.vito/migrate` (run between backup and start), `.vito/check` (has to succeed after the start)
+  or a whole routine of its own, `.vito/update`. They are run as root and only when they belong to root.
+- After a verified update the images the project ran on before are removed, and the newest five backups stay. That
+  is the only thing the plugin ever removes.
+- `update_wait_seconds` sets how long a project gets to become healthy. An update may now run for up to an hour.
+
 ## 0.1.0
 
 The first version.

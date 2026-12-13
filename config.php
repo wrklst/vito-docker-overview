@@ -7,6 +7,10 @@ return [
     // How old the answer of the registries may get before the scheduled check asks them again. "Check now" always asks.
     'update_check_interval_hours' => 24,
 
+    // How many seconds a project gets after an update to be up, with every health check healthy, before the
+    // update is rolled back: its previous images, databases and mounted directories return.
+    'update_wait_seconds' => 600,
+
     // A listing that is older than this many hours is shown as out of date in the overview.
     'stale_after_hours' => 6,
 

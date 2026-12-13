@@ -51,6 +51,18 @@ class Operator
         $locate = Shell::locateDocker();
         $steps = implode("\n", $steps);
 
+        // The update of a project is a routine of its own, with its own steps and its own way back.
+        if ($action === 'update') {
+            return <<<BASH
+            {$locate}
+            {$steps}
+
+            echo
+            if [ "\$FAILED" = "1" ]; then echo "{$marker}failed"; fi
+            echo "{$marker}end"
+            BASH;
+        }
+
         return <<<BASH
         {$locate}
         FAILED=0
@@ -122,8 +134,8 @@ class Operator
     }
 
     /**
-     * Pull the images the compose files name and recreate the containers whose image changed. The tags in the
-     * files decide what is pulled; they are not touched.
+     * Pull the images the compose files name and bring the project up on them, the careful way: see SafeUpdate.
+     * The tags in the files decide what is pulled; they are not touched.
      *
      * @return list<string>|null
      */
@@ -135,19 +147,21 @@ class Operator
             return null;
         }
 
-        // All services, unless some have an image no registry knows: then only the others are named.
-        $services = $record->localServices($project) === [] ? '' : ' '.implode(' ', array_map('escapeshellarg', $record->pullableServices($project)));
+        $group = $record->project($project);
 
-        return [
-            "compose() { {$compose} \"\$@\"; }",
-            // Services that are built on the server have nothing to pull; newer versions of compose can skip them.
-            'BUILDABLE=""',
-            'if dk compose pull --help 2>/dev/null | grep -q -- --ignore-buildable; then BUILDABLE="--ignore-buildable"; fi',
-            'step pull compose pull $BUILDABLE'.$services,
-            // With a failed pull the project stays as it runs.
-            'if [ "$FAILED" = "0" ]; then step up compose up -d; fi',
-            'if [ "$FAILED" = "0" ]; then step status compose ps -a; fi',
-        ];
+        if ($group === null || ! Shell::validPath($group['working_dir'] ?? null)) {
+            return null;
+        }
+
+        // All services, unless some have an image no registry knows: then only the others are pulled.
+        return SafeUpdate::lines(
+            $project,
+            (string) $group['working_dir'],
+            $compose,
+            $group['containers'],
+            $record->localServices($project) === [] ? [] : $record->pullableServices($project),
+            max(60, (int) config('docker-overview.update_wait_seconds', 600)),
+        );
     }
 
     /**
@@ -165,7 +179,7 @@ class Operator
             }
 
             // Unlike the checks, an action is written to the logs of the server: it changes what runs there.
-            $output = $server->ssh()->exec($script, 'docker-'.$action->action, timeout: 840);
+            $output = $server->ssh()->exec($script, 'docker-'.$action->action, timeout: $action->action === 'update' ? 3300 : 840);
             [$ok, $log] = $this->parse($output);
         } catch (Throwable $exception) {
             [$ok, $log] = [false, 'The action could not be run: '.mb_substr($exception->getMessage(), 0, 500)];

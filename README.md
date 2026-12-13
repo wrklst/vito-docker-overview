@@ -67,9 +67,10 @@ an hour, also by later checks, and what was known about its images before stays,
 
 - **Restart**, **Stop**, **Start** for a container.
 - **Restart all** for a compose project (`docker compose restart`).
-- **Pull and up** for a compose project: `docker compose pull`, then `docker compose up -d`, with the directory and
-  the files the project was started from, as compose records them in the labels of its containers. Containers whose
-  image or settings changed are recreated. If the pull fails, nothing is brought up.
+- **Pull and up** for a compose project updates it the careful way, see "How a project is updated" below: the new
+  images first, a checked backup of its databases, then the change, and a way back for images and data when the
+  project does not come up healthy. Compose is called with the directory and the files the project was started
+  from, as it records them in the labels of its containers.
 - **Update all projects** runs "Pull and up" for every project that has a newer image waiting. Each project has a
   switch, "Included" or "Manual only"; a project that is manual only is left alone by it.
 - **Logs** shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
@@ -79,8 +80,51 @@ Restart, stop and both project actions ask before they run. Actions run in Vito'
 they are done and shows the end of what the server said. They are written to the server's logs in Vito. After an
 action the server is listed again; a container that ran before and does not run afterwards makes it a failed action.
 
-The plugin never removes anything. It has no command that deletes a container, an image, a volume or a network, and
-runs no `down`, no `prune` and no `up --remove-orphans`.
+The plugin never removes a container, a volume or a network, and runs no `down`, no `prune` and no
+`up --remove-orphans`. The one thing it removes is what an update of its own replaced: after an update that was
+verified, the images the project ran on before, and the backups of updates before the last five.
+
+## How a project is updated
+
+"Pull and up" follows the routine one writes by hand for an application that holds data:
+
+1. **Pull.** The new images are fetched while everything keeps running. If the pull fails, or no container would
+   get another image, nothing is stopped and nothing changes.
+2. **Stop.** The containers that serve the application are stopped. Its data stores (PostgreSQL, MySQL, MariaDB,
+   Redis, MongoDB and their kin, told by the name of the image) keep running.
+3. **Backup.** Every PostgreSQL database of the project is dumped with `pg_dump -Fc`, MySQL and MariaDB with all
+   databases in one dump, and each dump is checked. Directories below the project directory that containers mount
+   (an SQLite file, uploads, settings; up to 5 GB each) are copied, as are the compose files. All of it goes to
+   `.vito/backups/<time>` in the project directory, readable by root only. If a backup fails, the update ends
+   there and the application is started again as it was.
+4. **Migrate.** If the project has a file `.vito/migrate`, it is run now: what the application needs between two
+   versions and does not do by itself when it starts.
+5. **Up.** `docker compose up -d` brings the project up on the new images.
+6. **Verify.** Every container that ran before has to run again, none may be restarting, and every health check has
+   to report healthy, within ten minutes (`update_wait_seconds`). Then `.vito/check` is run, if the project has
+   one, and has to end with 0: a place for "the login page answers with 200" or "the API reports the version".
+7. **Roll back**, if step 4, 5 or 6 failed: the previous images get their names back, the databases are dropped
+   and restored from the dumps, the copied directories and compose files are put back, and the project is brought
+   up as it was. The action is shown as failed, with what the containers logged.
+8. **Clean up**, after a verified update: the images the project ran on before are removed, and of the backups in
+   `.vito/backups` the newest five stay.
+
+**A routine of your own.** A project with a file `.vito/update` is updated by that file instead, and the plugin
+only verifies afterwards that everything that ran before runs again. That is for applications whose update is more
+than new images: a version that is pinned in the compose file and has to be moved, a patch that has to be merged
+onto a new release, an image that is built on the server.
+
+The three files get `VITO_PROJECT`, `VITO_PROJECT_DIR` and `VITO_BACKUP_DIR` in their environment and are run as
+root. So they are only run when they and the directory `.vito` belong to root and nobody else can write them;
+otherwise the user who owns the project's files could have anything run as root. Set them up like this:
+
+```sh
+sudo install -d -o root -g root -m 755 /path/to/project/.vito
+sudo install -o root -g root -m 755 my-check.sh /path/to/project/.vito/check
+```
+
+What the routine cannot know: data an application keeps in a named volume as plain files is not copied (dump it
+in `.vito/migrate` if it matters), and a major upgrade of a database engine needs a dump and a restore by hand.
 
 ## Requirements
 
@@ -145,7 +189,14 @@ docker stop <container>
 docker start <container>
 docker compose -p <project> --project-directory <dir> -f <file> [-f <file>] [--env-file <file>] restart
 docker compose -p <project> --project-directory <dir> -f <file> … pull [--ignore-buildable]
+docker tag <running image> vito-rollback/<project>-<service>:<time>     # so the way back needs no download
+docker stop <containers that serve the application>
+docker exec <database container> pg_dump | mysqldump …                  # into .vito/backups/<time>
+<project dir>/.vito/migrate                                             # if present, as root
 docker compose -p <project> --project-directory <dir> -f <file> … up -d
+docker inspect <containers>                                             # until running and healthy
+<project dir>/.vito/check                                               # if present, as root
+docker rmi vito-rollback/…                                              # after a verified update
 docker compose -p <project> --project-directory <dir> -f <file> … ps -a
 docker logs --timestamps --tail <lines> <container>
 ```
@@ -190,6 +241,7 @@ Defaults live in [`config.php`](config.php). Override them in Vito's configurati
 | --- | --- | --- |
 | `check_interval_minutes` | `60` | How often the containers of all servers are listed |
 | `update_check_interval_hours` | `24` | How old the registries' answer may get before the scheduled check asks again |
+| `update_wait_seconds` | `600` | How long a project gets to be up and healthy after an update before it is rolled back |
 | `stale_after_hours` | `6` | Listings older than this are marked as old |
 | `notify_on_new_updates` | `true` | Whether newly found newer images are sent to the notification channels |
 | `vito_navigation` | `true` | Whether Vito's navigation gets the entries "Docker" (see below) |
@@ -222,7 +274,8 @@ the project of the server.
 ## Limitations
 
 - "Pull and up" runs compose with the files as they are on the server. If someone changed them since the project was
-  started, those changes are applied too. Nothing is rolled back when the new image does not start.
+  started, those changes are applied too.
+- While a project is updated its application is down: from the stop until the new containers are healthy.
 - Compose files that need more than compose records in its labels (profiles, variables from the shell that started
   the project) cannot be reproduced; update such a project on the server.
 - Newer versions are only found among tags of exactly the same kind: for `1.27-alpine3.22` not `1.28-alpine3.23`.
@@ -247,7 +300,10 @@ listing they read was captured from a real host.
 
 Version 0.1.0 was also run by hand against a real server (Docker 29.10, Compose 5.8, Ubuntu 26.04, arm64), as a
 user with sudo and as a user in the `docker` group, and against Docker Hub and ghcr.io: the listing, every state
-of the update check, restart, stop and start, restart of a project, "Pull and up" and the logs. Not run against a
+of the update check, restart, stop and start, restart of a project, "Pull and up" and the logs. The update routine
+of 0.2.0 was run there as well: an update that goes through, one whose check fails after a migration changed the
+data (database, mounted directory and image came back), one with nothing new, a routine of the project's own, and
+files in `.vito` that are refused because they do not belong to root or others can write them. Not run against a
 real server yet: the actions through Vito's own queue worker and from the browser, and older Docker versions.
 
 ## License
