@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+- A container that ran to its end without an error and is not set to restart is shown as "Finished" instead of
+  "Stopped": a one-off of its project, such as a migration or a service that only exists for the others to inherit
+  from (the `base` service of some compose files). It looked like a part of the application that was down.
+
 ## 0.2.2
 
 Hardening after a review of the plugin's security.

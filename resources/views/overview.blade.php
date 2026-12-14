@@ -31,6 +31,9 @@
             $container['state'] === 'running' => ['Running', 'ok'],
             $container['state'] === 'restarting' => ['Restarting', 'bad'],
             $container['state'] === 'exited' && $container['problem'] => ['Exited ('.$container['exit_code'].')', 'bad'],
+            // Ran to its end by itself and is not meant to be restarted: a one-off of the project, such as a migration
+            // or a service that only exists for others to inherit from. That is not a container somebody stopped.
+            $container['state'] === 'exited' && (int) $container['exit_code'] === 0 && in_array($container['restart_policy'], ['no', '', null], true) => ['Finished', 'plain'],
             $container['state'] === 'exited' => ['Stopped', 'plain'],
             default => [ucfirst((string) $container['state']), $container['problem'] ? 'bad' : 'plain'],
         };
@@ -254,7 +257,7 @@
                                 </span>
                                 <span class="cell">
                                     @if ($done?->isRunning()) <span class="badge info">{{ ucfirst($done->action === 'stop' ? 'stopp' : $done->action) }}ing…</span>
-                                    @else <span class="badge {{ $stateClass }}">{{ $stateLabel }}</span>
+                                    @else <span class="badge {{ $stateClass }}" @if ($stateLabel === 'Finished') title="Ran to its end without an error and is not set to restart: a one-off of the project. Nothing is wrong." @endif>{{ $stateLabel }}</span>
                                     @endif
                                 </span>
                                 <span class="cell muted num">

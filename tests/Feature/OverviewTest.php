@@ -374,3 +374,11 @@ test('names on the page are text, also inside the questions before an action', f
     expect($html)->not->toContain('<script>alert(1)')->not->toContain('onsubmit=')
         ->toContain('data-confirm="Restart calendar-app-1 on o&#039;brien&quot;&lt;script&gt;');
 });
+
+test('a container that ran to its end by itself is shown as finished, not as stopped', function (): void {
+    // "tracker" of the listing ended with 0 and is not set to restart; nobody stopped it and nothing is wrong.
+    dkoRecord($this->server);
+
+    $this->get(Urls::index())->assertOk()->assertSee('Finished')->assertSee('a one-off of the project')
+        ->assertDontSee('>Stopped</span>', false);
+});
