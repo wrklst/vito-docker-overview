@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4
+
+- **Where to update is easier to find.** The button of a project that has a newer image waiting reads "Update"
+  instead of "Pull and up", and the row of the container with the newer image has an "Update" button of its own
+  next to "Restart". It updates the project the container belongs to, as before: a compose project is updated as a
+  whole. A project without a newer image keeps "Pull and up".
+- The badge "x.y available" says what to do about it: change the tag in the compose file, whose path it names,
+  then pull and up. That stays a decision of yours.
+
 ## 0.2.3
 
 - A container that ran to its end without an error and is not set to restart is shown as "Finished" instead of

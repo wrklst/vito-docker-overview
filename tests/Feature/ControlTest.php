@@ -142,6 +142,10 @@ test('the owner sees the actions, each disruptive one with a question first', fu
         ->assertSee('Restart all')->assertSee('Pull and up')->assertSee('Update all projects (1)')->assertSee('Included')
         ->getContent();
 
+    // Where one looks for it: the project with a newer image says "Update", and so does the row of that container.
+    expect($html)->toContain('>Update</button>')->toContain('A compose project is updated as a whole')
+        ->and(substr_count($html, '>Update</button>'))->toBeGreaterThanOrEqual(2);
+
     expect($html)
         ->toContain('data-confirm="Restart calendar-app-1 on apps-one?"')
         ->toContain('data-confirm="Stop calendar-app-1 on apps-one?')

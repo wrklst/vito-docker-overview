@@ -41,7 +41,9 @@ the registry itself, with one HEAD request and without signing in, which works f
 registry refuses Vito (a private image) or Vito may not ask it (a registry on the server's own network), the server
 asks with the sign-in it has (`docker buildx imagetools inspect --raw`). Nothing is pulled. For images of several
 architectures the digest of the index is compared, which is the one Docker records. The state is "Newer image",
-"Current" or "Unknown" with the reason. **Pull and up** of the project installs a newer image.
+"Current" or "Unknown" with the reason. **Update** installs a newer image: the button of the project, or the one in
+the row of the container, pulls the project and brings it up again (it reads "Pull and up" while no newer image is
+known).
 
 **A newer version.** Where a tag is a version (`v4.20.3`, `2.7.1`, `18`, `8-alpine`, `v6.2.0-arm`), the tags of the
 registry are searched for newer ones of the same kind: the same prefix, the same suffix and as many numbers. They

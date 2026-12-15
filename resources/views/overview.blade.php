@@ -14,7 +14,7 @@
     // How the state of an image reads in the list: label, colour and the sentence behind it.
     $updateBadge = function (array $container): array {
         return match ($container['update']) {
-            DockerServer::OUTDATED => ['Newer image', 'warn', 'The registry has a newer image for the tag '.$container['tag'].'. "Pull and up" of the project installs it.'],
+            DockerServer::OUTDATED => ['Newer image', 'warn', 'The registry has a newer image for the tag '.$container['tag'].'. "Update" installs it: the project is pulled and brought up again.'],
             DockerServer::CURRENT => ['Current', 'ok', 'The container runs the image the registry has for the tag '.$container['tag'].'.'],
             DockerServer::LOCAL => ['Local image', 'plain', 'Built or loaded on the server. No registry knows this image, so there is nothing to compare it with.'],
             DockerServer::PINNED => ['Pinned', 'plain', (string) $container['update_reason']],
@@ -208,7 +208,8 @@
                                     <form method="POST" action="{{ Urls::project($server->id, $project, 'update', $back) }}"
                                           data-confirm="{{ "Pull the images of {$project} on {$server->name} and bring it up again?\n\nThis runs \"docker compose pull\" and \"docker compose up -d\" with the compose files as they are on the server. Containers whose image or settings changed are recreated and are away for a moment." }}">
                                         @csrf
-                                        <button class="btn btn-small {{ $group['outdated'] !== [] ? 'btn-primary' : '' }}" type="submit" @disabled($group['busy'])>Pull and up</button>
+                                        <button class="btn btn-small {{ $group['outdated'] !== [] ? 'btn-primary' : '' }}" type="submit" @disabled($group['busy'])
+                                                title="{{ $group['outdated'] !== [] ? 'Installs the newer '.Str::plural('image', count($group['outdated'])).' of this project: pull, then up.' : 'Pulls the images of this project and brings it up again. No newer image is known right now.' }}">{{ $group['outdated'] !== [] ? 'Update' : 'Pull and up' }}</button>
                                     </form>
                                 @endif
                             </div>
@@ -271,7 +272,7 @@
                                 <span class="cell mono">{{ $container['ports'] === [] ? '–' : implode(' ', $container['ports']) }}</span>
                                 <span class="cell">
                                     <span class="badge {{ $updateClass }}" title="{{ $updateText }}">{{ $updateLabel }}</span>
-                                    @if ($container['newest']) <span class="badge info" title="A newer version tag of the same kind exists at the registry. Changing the tag in the compose file is your decision.">{{ $container['newest'] }} available</span> @endif
+                                    @if ($container['newest']) <span class="badge info" title="A newer version tag of the same kind exists at the registry. To move to it, change the tag in the compose file on the server{{ $group['config_files'] !== [] ? ' ('.implode(', ', $group['config_files']).')' : '' }}, then press &quot;Pull and up&quot; of the project. That step is yours: a new version can need more than a new image.">{{ $container['newest'] }} available</span> @endif
                                 </span>
                                 <span class="rowtools">
                                     @if ($row['canManage'])
@@ -280,6 +281,14 @@
                                             @csrf
                                             <button class="btn btn-small" type="submit" @disabled($container['busy']) aria-label="Restart {{ $name }}">Restart</button>
                                         </form>
+                                        {{-- Where one looks for it: next to the container that has a newer image. A project is updated as a whole. --}}
+                                        @if ($project && $group['canUpdate'] && $container['update'] === DockerServer::OUTDATED)
+                                            <form method="POST" action="{{ Urls::project($server->id, $project, 'update', $back) }}"
+                                                  data-confirm="{{ "Update {$project} on {$server->name}?\n\nA compose project is updated as a whole: the newer images are pulled and the project is brought up again (\"docker compose pull\", \"docker compose up -d\"). Containers whose image changed are recreated and are away for a moment." }}">
+                                                @csrf
+                                                <button class="btn btn-small btn-primary" type="submit" @disabled($group['busy']) aria-label="Update {{ $project }}, which {{ $name }} belongs to">Update</button>
+                                            </form>
+                                        @endif
                                     @endif
                                 </span>
                             </summary>
