@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- **"Update all" updates everything that has something newer**, also versions that are pinned in a compose file:
+  `nginx:1.27.0` becomes `nginx:1.27.5` there, or in the `.env` variable that holds the version. Nothing has to be
+  edited by hand any more. The question before it lists the new versions.
+- Every project is still saved first (databases, mounted directories, compose files), then migrated
+  (`.vito/migrate`, where a project has one; most applications migrate themselves when they start), started and checked.
+  One that does not come up again goes back to the old version with its data.
+- Databases only move within their major version. The next one needs a dump and a restore and is marked "by hand".
+- `move_versions` in `config.php` switches this off.
+- Fixed: on a fast server the check whether compose can leave out local images, and whether a mounted directory has to
+  be restored in a roll back, could come out wrong by chance.
+- The API lists the versions an update moves to (`version_moves`).
+
 ## 0.2.4
 
 - **Where to update is easier to find.** The button of a project that has a newer image waiting reads "Update"

@@ -52,7 +52,7 @@ class OverviewController extends Controller
             || ($row['record']->docker_version === null && in_array($row['record']->status, [DockerServer::PENDING, DockerServer::CHECKING], true));
 
         $visible = match ($filter) {
-            'outdated' => $docker->map(fn (array $row): array => Listing::only($row, fn (array $group): bool => $group['outdated'] !== []))->filter(fn (array $row): bool => $row['groups'] !== []),
+            'outdated' => $docker->map(fn (array $row): array => Listing::only($row, fn (array $group): bool => $group['waiting']))->filter(fn (array $row): bool => $row['groups'] !== []),
             'problems' => $docker->map(fn (array $row): array => Listing::only($row, fn (array $group): bool => $group['problems'] > 0))->filter(fn (array $row): bool => $row['groups'] !== []),
             'failed' => $rows->filter(fn (array $row): bool => $row['record']?->status === DockerServer::FAILED),
             // In the list of all servers those without Docker are counted and left out. Asked for by itself, a
@@ -65,7 +65,7 @@ class OverviewController extends Controller
 
         return $this->page($request, 'overview', [
             // Servers with newer images waiting first, then by name.
-            'rows' => $visible->sortBy(fn (array $row): array => [collect($row['groups'])->contains(fn (array $group): bool => $group['outdated'] !== []) ? 0 : 1, $row['server']->name])->values(),
+            'rows' => $visible->sortBy(fn (array $row): array => [collect($row['groups'])->contains(fn (array $group): bool => $group['waiting']) ? 0 : 1, $row['server']->name])->values(),
             'only' => $only,
             'filter' => $filter,
             'counts' => [
@@ -73,7 +73,7 @@ class OverviewController extends Controller
                 'containers' => $containers->count(),
                 'running' => $containers->where('state', 'running')->count(),
                 'problems' => $containers->where('problem', true)->count(),
-                'outdated' => $groups->filter(fn (array $group): bool => $group['outdated'] !== [])->count(),
+                'outdated' => $groups->filter(fn (array $group): bool => $group['waiting'])->count(),
                 'versions' => $containers->filter(fn (array $container): bool => $container['newest'] !== null)->pluck('image')->unique()->count(),
                 'failed' => $rows->filter(fn (array $row): bool => $row['record']?->status === DockerServer::FAILED)->count(),
                 'unchecked' => $rows->filter($unknown)->count(),
@@ -82,6 +82,8 @@ class OverviewController extends Controller
             'checking' => $rows->contains(fn (array $row): bool => $row['record']?->status === DockerServer::CHECKING),
             'acting' => $actions->contains(fn (DockerAction $action): bool => $action->isRunning()),
             'bulk' => $groups->filter(fn (array $group): bool => $group['inBulk'])->count(),
+            // What "Update all" moves to another version, to be read before it is pressed.
+            'bulkMoves' => $groups->filter(fn (array $group): bool => $group['inBulk'])->flatMap(fn (array $group): array => array_map(fn (array $move): string => "{$group['project']}: ".Str::afterLast($move['image'], '/')." {$move['from']} → {$move['to']}", array_values($group['moves'])))->unique()->values(),
             'lastCheck' => $records->max('checked_at'),
         ]);
     }
@@ -219,7 +221,7 @@ class OverviewController extends Controller
             'servers' => $records->count(),
             'containers' => $records->sum(fn (DockerServer $record): int => count($record->containerList())),
             // Projects, and containers outside compose, that have a newer image waiting for the tag they name.
-            'outdated' => $records->sum(fn (DockerServer $record): int => count($record->outdatedProjects())
+            'outdated' => $records->sum(fn (DockerServer $record): int => count(array_unique([...array_keys($record->outdatedProjects()), ...array_keys(array_filter(array_diff_key($record->groups(), ['' => 1]), fn (array $group): bool => $record->versionMoves((string) $group['project']) !== []))]))
                 + count(array_filter($record->groups()['']['containers'] ?? [], $record->isOutdated(...)))),
             'problems' => $records->sum(fn (DockerServer $record): int => count($record->problems())),
         ]);

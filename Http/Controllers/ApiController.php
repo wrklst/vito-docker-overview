@@ -51,6 +51,8 @@ class ApiController extends Controller
                 'running' => $group['running'],
                 'problems' => $group['problems'],
                 'outdated_images' => $group['outdated'],
+                // Service => the version an update moves it to.
+                'version_moves' => (object) array_map(fn (array $move): array => ['image' => $move['image'], 'from' => $move['from'], 'to' => $move['to']], $group['moves']),
                 'can_update' => $group['canUpdate'],
                 'bulk_updates' => $group['project'] === null ? null : ! $group['manual'],
                 'action' => $group['action'] ? self::actionData($group['action']) : null,

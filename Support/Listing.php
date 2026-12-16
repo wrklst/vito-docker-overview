@@ -47,6 +47,8 @@ class Listing
             $outdated = array_values(array_unique(array_column(array_filter($containers, fn (array $container): bool => $container['update'] === DockerServer::OUTDATED), 'image')));
             $busy = (bool) $action?->isRunning() || collect($containers)->contains(fn (array $container): bool => $container['busy']);
             $canUpdate = $name !== '' && $record->canUpdate($name);
+            $moves = $canUpdate ? $record->versionMoves($name) : [];
+            $containers = array_map(fn (array $container): array => [...$container, 'moves_to' => $moves[(string) ($container['service'] ?? '')]['to'] ?? null], $containers);
 
             $groups[] = [
                 'project' => $group['project'],
@@ -56,12 +58,16 @@ class Listing
                 'running' => count(array_filter($containers, fn (array $container): bool => $container['state'] === 'running')),
                 'problems' => count(array_filter($containers, fn (array $container): bool => $container['problem'])),
                 'outdated' => $outdated,
+                // Service => the version an update moves it to, by changing the tag the compose files name.
+                'moves' => $moves,
+                // Whether an update has something to do here.
+                'waiting' => $outdated !== [] || $moves !== [],
                 'canUpdate' => $canUpdate,
                 'manual' => $name !== '' && $record->isManual($name),
                 'busy' => $busy,
                 'action' => $action,
-                // Whether "Update all projects" would update this one.
-                'inBulk' => $canManage && $canUpdate && $outdated !== [] && ! $busy && ! $record->isManual($name),
+                // Whether "Update all" would update this one.
+                'inBulk' => $canManage && $canUpdate && ($outdated !== [] || $moves !== []) && ! $busy && ! $record->isManual($name),
             ];
         }
 

@@ -168,7 +168,7 @@ test('newer version tags of the same kind are shown as information, from docker 
     // Docker Hub is asked for the tags of the kind in use.
     Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'library/redis/tags') && str_contains($request->url(), 'name=alpine'));
 
-    $this->get(Urls::index())->assertOk()->assertSee('v4.21.0 available')->assertSee('19 available')->assertSee('9-alpine available');
+    $this->get(Urls::index())->assertOk()->assertSee('→ v4.21.0')->assertSee('19 by hand')->assertSee('9-alpine by hand');
 });
 
 test('an image docker recorded no registry for is a local image and nobody is asked about it', function (): void {

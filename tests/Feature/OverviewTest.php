@@ -64,7 +64,7 @@ test('the overview lists the containers by compose project with image, version, 
         ->assertSee('0.42% · 312.5MiB')
         ->assertSee('127.0.0.1:3000→3000/tcp')
         ->assertSee('Newer image')
-        ->assertSee('v4.21.0 available')
+        ->assertSee('→ v4.21.0')
         ->assertSee('v4.21.0, v4.20.5')
         ->assertSee('Current')
         ->assertSee('Local image')
@@ -127,7 +127,7 @@ test('the filters show the projects with newer images and the ones that need a l
     $this->get(Urls::index(['show' => 'outdated']))->assertOk()->assertSee('calendar-db-1')->assertDontSee('helpdesk-rails-1')->assertDontSee('imgproxy');
     $this->get(Urls::index(['show' => 'problems']))->assertOk()->assertSee('helpdesk-sidekiq-1')->assertDontSee('calendar-db-1');
     $this->get(Urls::index(['show' => 'failed']))->assertOk()->assertSee('Nothing matches this filter');
-    $this->get(Urls::index())->assertSee('Newer images (1)')->assertSee('Need a look (1)');
+    $this->get(Urls::index())->assertSee('Updates (1)')->assertSee('Need a look (1)');
 });
 
 test('the overview is one list across servers that puts servers with newer images first, and can show one server', function (): void {

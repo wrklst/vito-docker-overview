@@ -51,10 +51,18 @@ class SafeUpdate
      * @param  string  $compose  How compose is called for the project.
      * @param  list<array<string, mixed>>  $containers  The containers of the project, from the last listing.
      * @param  list<string>  $pull  Services to pull; empty means all.
+     * @param  array<string, array{image: string, from: string, to: string}>  $moves  Service => the version it moves to.
+     * @param  list<string>  $files  The compose and environment files of the project, where a version can be named.
      * @return list<string>
      */
-    public static function lines(string $project, string $directory, string $compose, array $containers, array $pull, int $wait = 600): array
+    public static function lines(string $project, string $directory, string $compose, array $containers, array $pull, int $wait = 600, array $moves = [], array $files = []): array
     {
+        // In a pattern of sed only the dot of a name means more than itself.
+        $pattern = fn (string $value): string => str_replace('.', '\\.', $value);
+        $moveLines = implode("\n            ", array_map(fn (string $service, array $move): string => 'move_version '.escapeshellarg($service).' '.escapeshellarg($move['image']).' '.escapeshellarg($move['from']).' '.escapeshellarg($move['to']).' '.escapeshellarg($pattern($move['image'])).' '.escapeshellarg($pattern($move['from'])).' || SKIPPED=1', array_keys($moves), $moves));
+        $moveFiles = implode(' ', array_map('escapeshellarg', array_values(array_filter($files, fn (mixed $file): bool => Shell::validPath($file)))));
+        $moving = $moves === [] ? '' : 'say "versions"';
+
         $marker = Shell::MARKER;
         $names = fn (array $containers): string => implode(' ', array_map(fn (array $container): string => escapeshellarg((string) $container['name']), $containers));
         $valid = array_values(array_filter($containers, fn (array $container): bool => Shell::validName($container['name'] ?? null)));
@@ -107,6 +115,56 @@ class SafeUpdate
             done
             root chmod 700 "\$DIR/.vito/backups" && root install -d -o root -g root -m 700 "\$BACKUP" "\$BACKUP/compose"
         }
+        # A version that is pinned in the compose files is moved there: the tag after the name of the image, or the
+        # variable that holds it. What was changed is kept as it was, and goes back when the update does.
+        FILES=({$moveFiles}); declare -A TARGET; MOVED=0; SKIPPED=0
+        keep() {
+            grep -qxF "\$1" "\$WORK/edited" 2>/dev/null && return 0
+            local n=\$(( \$(wc -l < "\$WORK/edited") + 1 ))
+            root cp -a "\$1" "\$WORK/original-\$n" && echo "\$1" >> "\$WORK/edited"
+        }
+        unmove() {
+            local n=0 path
+            while read -r path; do n=\$((n + 1)); root cp -a "\$WORK/original-\$n" "\$path"; done < "\$WORK/edited"
+            [ "\$MOVED" = "1" ] && echo "The compose files name the versions of before again."
+            MOVED=0; : > "\$WORK/edited"
+        }
+        move_version() {
+            local service="\$1" image="\$2" old="\$3" new="\$4" image_p="\$5" old_p="\$6" file var env images n=0
+            mkdir -p "\$WORK/try"
+            for file in "\${FILES[@]}" "\$DIR/.env"; do n=\$((n + 1)); rm -f "\$WORK/try/\$n"; root test -f "\$file" && root cp -a "\$file" "\$WORK/try/\$n"; done
+            for file in "\${FILES[@]}" "\$DIR/.env"; do
+                root test -f "\$file" || continue
+                # The tag written out after the image, also as the value a variable falls back to.
+                if root grep -qE "\$image_p:\$old_p([^A-Za-z0-9._-]|\$)" "\$file"; then
+                    keep "\$file" && root sed -i -E "s~\$image_p:\$old_p([^A-Za-z0-9._-]|\$)~\$image:\$new\\1~g" "\$file"
+                fi
+                if root grep -qE "\$image_p[^[:space:]]*:-\$old_p\\}" "\$file"; then
+                    keep "\$file" && root sed -i -E "\\~\$image_p~ s~:-\$old_p\\}~:-\$new}~g" "\$file"
+                fi
+                # The tag in a variable: the variables the line of the image names, where a file sets one to this version.
+                for var in \$(root grep -hE "image:.*\$image_p" "\$file" 2>/dev/null | grep -oE '\\\$\\{?[A-Za-z_][A-Za-z0-9_]*' | tr -d '\${' | sort -u); do
+                    for env in "\${FILES[@]}" "\$DIR/.env"; do
+                        root test -f "\$env" || continue
+                        if root grep -qE "^[[:space:]]*(export[[:space:]]+)?\$var=[\"']?\$old_p[\"']?[[:space:]]*\$" "\$env"; then
+                            keep "\$env" && root sed -i -E "s~^([[:space:]]*(export[[:space:]]+)?\$var=[\"']?)\$old_p([\"']?[[:space:]]*)\$~\\1\$new\\3~" "\$env"
+                        fi
+                    done
+                done
+            done
+            # Read whole before it is searched: a search that ends early would count as a failure of compose.
+            images=\$(compose config --images 2>/dev/null)
+            if grep -qE "(^|/)\$image_p:\$(printf '%s' "\$new" | sed 's/\\./\\\\./g')\$" <<< "\$images"; then
+                TARGET["\$service"]="\$image:\$new"; MOVED=1
+                echo "\$service: \$image \$old -> \$new"
+            else
+                echo "\$service: the version \$old of \$image is not named in the compose files in a way that can be moved from here. It stays as it is; change it there by hand."
+                n=0
+                for file in "\${FILES[@]}" "\$DIR/.env"; do n=\$((n + 1)); root test -f "\$WORK/try/\$n" && root cp -a "\$WORK/try/\$n" "\$file"; done
+                return 1
+            fi
+        }
+
         hook() { root env VITO_PROJECT="\$PROJECT" VITO_PROJECT_DIR="\$DIR" VITO_BACKUP_DIR="\$BACKUP" "\$DIR/.vito/\$1"; }
 
         # Until every container that ran before runs, none restarts and every health check is healthy.
@@ -182,7 +240,7 @@ class SafeUpdate
             done
             for rel in \$(root sh -c "cd '\$BACKUP/binds' 2>/dev/null && find . -mindepth 1 -maxdepth 6 -type d" | sed 's#^\\./##'); do
                 # Only the directories that were copied themselves, not what lies inside them.
-                root test -d "\$DIR/\$rel" && binds | grep -qxF "\$rel" || continue
+                root test -d "\$DIR/\$rel" && grep -qxF "\$rel" <<< "\$(binds)" || continue
                 # Not through a link somebody put in the place of the directory since it was copied.
                 if root test -L "\$DIR/\$rel"; then echo "\$rel is a link now and is not written to. Its copy is in \$BACKUP/binds/\$rel."; RESTORED=0; continue; fi
                 root rsync -a --delete "\$BACKUP/binds/\$rel/" "\$DIR/\$rel/" 2>/dev/null || { root sh -c "rm -rf '\$DIR/\$rel' && cp -a '\$BACKUP/binds/\$rel' '\$DIR/\$rel'"; }
@@ -199,6 +257,7 @@ class SafeUpdate
                 [ -n "\$tag" ] && dk tag "\$tag" "\$reference" 2>/dev/null && echo "\$reference is the previous image again"
             done < "\$WORK/previous"
             for file in \$(root sh -c "ls '\$BACKUP/compose' 2>/dev/null"); do root cp -a "\$BACKUP/compose/\$file" "\$DIR/\$file"; done
+            unmove
             if [ \${#DATABASES[@]} -gt 0 ]; then dk start "\${DATABASES[@]}" > /dev/null 2>&1 || compose up -d > /dev/null 2>&1; fi
             if [ "\$CHANGED_DATA" = "1" ]; then restore; fi
             compose up -d 2>&1 | tail -n 20
@@ -209,7 +268,7 @@ class SafeUpdate
         }
 
         update() {
-            WORK=\$(mktemp -d); CHANGED_DATA=0; : > "\$WORK/previous"
+            WORK=\$(mktemp -d); CHANGED_DATA=0; : > "\$WORK/previous"; : > "\$WORK/edited"
 
             # 0. A routine of its own.
             if root test -e "\$DIR/.vito/update"; then
@@ -221,27 +280,35 @@ class SafeUpdate
                 return
             fi
 
+            # The versions the compose files name, before anything is pulled.
+            {$moving}
+            {$moveLines}
+
             # 1. The new images, while everything keeps running.
             say "pull"
             BUILDABLE=""
-            if dk compose pull --help 2>/dev/null | grep -q -- --ignore-buildable; then BUILDABLE="--ignore-buildable"; fi
-            compose pull \$BUILDABLE{$services} 2>&1 || { FAILED=1; echo; echo "{$marker}step-failed:pull"; return; }
+            if grep -q -- --ignore-buildable <<< "\$(dk compose pull --help 2>/dev/null)"; then BUILDABLE="--ignore-buildable"; fi
+            compose pull \$BUILDABLE{$services} 2>&1 || { unmove; FAILED=1; echo; echo "{$marker}step-failed:pull"; return; }
 
             local c reference current new changed=0
             for c in "\${ALL[@]}"; do
                 reference=\$(dk inspect -f '{{.Config.Image}}' "\$c" 2>/dev/null) || continue
                 current=\$(dk inspect -f '{{.Image}}' "\$c")
-                new=\$(dk image inspect -f '{{.Id}}' "\$reference" 2>/dev/null || echo "\$current")
+                service=\$(dk inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "\$c" 2>/dev/null || echo "\$c")
+                # A service that moves to another version gets the image of that version.
+                wanted=\${TARGET["\$service"]:-\$reference}
+                new=\$(dk image inspect -f '{{.Id}}' "\$wanted" 2>/dev/null || echo "\$current")
                 if [ "\$new" != "\$current" ]; then
                     changed=1
-                    service=\$(dk inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "\$c" 2>/dev/null || echo "\$c")
                     tag="vito-rollback/\$PROJECT-\$service:\$TS"
                     dk tag "\$current" "\$tag" && echo "\$tag \${reference%%@sha256:*}" >> "\$WORK/previous"
-                    echo "\$c: a newer image of \$reference is here"
+                    echo "\$c: a newer image is here: \$wanted"
                 fi
             done
             if [ "\$changed" = "0" ]; then
                 echo "Every container runs the image the registry has. Nothing was changed."
+                # A version was asked for and none could be moved: that is not "updated".
+                if [ "\$SKIPPED" = "1" ]; then unmove; FAILED=1; echo; echo "{$marker}step-failed:versions"; return; fi
                 # Containers that were created and never started, or files that changed since: compose decides.
                 compose up -d 2>&1 | tail -n 20 || FAILED=1
                 return
@@ -256,7 +323,10 @@ class SafeUpdate
             for file in \$(compose config --no-interpolate > /dev/null 2>&1; dk inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "\${ALL[0]}" 2>/dev/null | tr ',' ' '); do
                 case "\$file" in "\$DIR"/*) [ "\$PLACED" = "1" ] && root cp -a "\$file" "\$BACKUP/compose/\$(basename "\$file")" ;; esac
             done
+            # The backup holds the files as they were before a version was moved in them.
+            n=0; while read -r path; do n=\$((n + 1)); [ "\$PLACED" = "1" ] && root test -f "\$BACKUP/compose/\$(basename "\$path")" && root cp -a "\$WORK/original-\$n" "\$BACKUP/compose/\$(basename "\$path")"; done < "\$WORK/edited"
             if [ "\$PLACED" = "0" ] || ! dump_databases || ! copy_binds; then
+                unmove
                 echo "The backup failed, so nothing was changed. The application is started again as it was."
                 if [ \${#SERVING[@]} -gt 0 ]; then dk start "\${SERVING[@]}" > /dev/null 2>&1; fi
                 while read -r tag reference; do [ -n "\$tag" ] && dk tag "\$tag" "\$reference" 2>/dev/null; done < "\$WORK/previous"
@@ -291,6 +361,8 @@ class SafeUpdate
             # 8. The images of before, and the backups of updates long past.
             say "clean up"
             while read -r tag reference; do [ -n "\$tag" ] && dk rmi "\$tag" > /dev/null 2>&1 && echo "the previous image of \$reference is removed"; done < "\$WORK/previous"
+            # The version a service moved away from still has its own name. Docker keeps it where another container uses it.
+            if [ "\$MOVED" = "1" ]; then while read -r tag reference; do [ -n "\$tag" ] && dk rmi "\$reference" > /dev/null 2>&1; done < "\$WORK/previous"; fi
             if rooted "\$DIR/.vito" && rooted "\$DIR/.vito/backups"; then root sh -c "ls -1dt '\$DIR'/.vito/backups/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf"; fi
             echo "The backup of before this update is kept in \$BACKUP."
         }

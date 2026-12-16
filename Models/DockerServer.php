@@ -3,7 +3,10 @@
 namespace App\Vito\Plugins\Wrklst\VitoDockerOverview\Models;
 
 use App\Models\Server;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\SafeUpdate;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Database\SchemaManager;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Updates\ImageReference;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Updates\TagShape;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Carbon;
@@ -249,6 +252,58 @@ class DockerServer extends Model
     public function problems(): array
     {
         return array_values(array_filter($this->containerList(), self::hasProblem(...)));
+    }
+
+    /**
+     * The versions an update moves a project to: for every service whose image names a version tag and whose
+     * registry has a newer one of the same kind, the newest. A data store (PostgreSQL, MySQL, Redis and their kin)
+     * only moves within its major version: the next one does not read the files of the one before.
+     *
+     * @return array<string, array{image: string, from: string, to: string}> By service.
+     */
+    public function versionMoves(string $project): array
+    {
+        $moves = [];
+
+        if (! config('docker-overview.move_versions', true)) {
+            return $moves;
+        }
+
+        foreach ($this->project($project)['containers'] ?? [] as $container) {
+            $reference = ImageReference::parse((string) ($container['image'] ?? ''));
+            $service = $container['service'] ?? null;
+            $newer = array_values(array_filter((array) ($this->updateOf($container)['newer'] ?? []), 'is_string'));
+            $from = $reference?->tag;
+
+            if ($reference === null || ! is_string($service) || ! is_string($from) || $newer === [] || str_contains((string) $container['image'], '@sha256:')) {
+                continue;
+            }
+
+            if (SafeUpdate::isStore((string) $container['image'])) {
+                $major = TagShape::parse($from)['numbers'][0] ?? null;
+                $newer = array_values(array_filter($newer, fn (string $tag): bool => count(TagShape::parse($from)['numbers'] ?? []) > 1 && (TagShape::parse($tag)['numbers'][0] ?? null) === $major));
+            }
+
+            $image = (string) preg_replace('/:'.preg_quote($from, '/').'\z/', '', (string) preg_replace('/@sha256:.*\z/', '', (string) $container['image']));
+            $safe = fn (string $value): bool => preg_match('/\A[A-Za-z0-9][A-Za-z0-9._\/:-]{0,200}\z/', $value) === 1;
+
+            if ($newer !== [] && $safe($image) && $safe($from) && $safe($newer[0]) && ! str_contains($newer[0], '/') && ! str_contains($newer[0], ':')
+                && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z/', $service) === 1) {
+                $moves[$service] = ['image' => $image, 'from' => $from, 'to' => $newer[0]];
+            }
+        }
+
+        return $moves;
+    }
+
+    /**
+     * Whether a newer version waits for a store that is not moved from here: its next major version.
+     *
+     * @param  array<string, mixed>  $container
+     */
+    public function staysByHand(array $container): bool
+    {
+        return $this->newerVersion($container) !== null && ! isset($this->versionMoves((string) ($container['project'] ?? ''))[(string) ($container['service'] ?? '')]);
     }
 
     public function isManual(string $project): bool

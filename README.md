@@ -47,8 +47,17 @@ known).
 
 **A newer version.** Where a tag is a version (`v4.20.3`, `2.7.1`, `18`, `8-alpine`, `v6.2.0-arm`), the tags of the
 registry are searched for newer ones of the same kind: the same prefix, the same suffix and as many numbers. They
-are shown as information, "v4.21.0 available". The plugin never edits a compose file: to move to another version,
-change the tag in the compose file on the server, then use "Pull and up".
+are shown as "→ v4.21.0", and **Update** moves the project there: it writes the new version into the compose file (or
+into the variable of the `.env` that holds it) and brings the project up with it. If the project does not come up, the
+old version goes back into the file together with the images and the data.
+
+- A **database** (PostgreSQL, MySQL, MariaDB, Redis, MongoDB and their kin) only moves within its major version, 16.3 to
+  16.6. The next major version does not read the files of the one before; it is shown as "19 by hand".
+- A version that is not written in the files the project is started from (it comes from an `extends` in another file,
+  for example) stays as it is, and the log of the update says so. The other services are updated all the same.
+- An image that is pinned by its digest stays.
+- With `move_versions` set to `false` in `config.php` compose files are never changed, and only newer images of the
+  versions as they are written are pulled.
 
 - For `18`, newer versions are `19` and above; `18.1` is not listed, because `18` moves there by itself and the
   comparison of digests finds that.
@@ -73,8 +82,10 @@ an hour, also by later checks, and what was known about its images before stays,
   images first, a checked backup of its databases, then the change, and a way back for images and data when the
   project does not come up healthy. Compose is called with the directory and the files the project was started
   from, as it records them in the labels of its containers.
-- **Update all projects** runs "Pull and up" for every project that has a newer image waiting. Each project has a
-  switch, "Included" or "Manual only"; a project that is manual only is left alone by it.
+- **Update all** does this for every project that has anything newer waiting, an image or a version, after a question
+  that lists the new versions. Projects of one server run one after the other. A project that does not come up again
+  goes back to what it was and is shown as failed; the others go on. Each project has a button "Included" or "Manual
+  only" that takes it out.
 - **Logs** (for those who may manage the server) shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
   moment, with a refresh. Nothing of it is stored in Vito.
 

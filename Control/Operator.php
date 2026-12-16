@@ -161,6 +161,8 @@ class Operator
             $group['containers'],
             $record->localServices($project) === [] ? [] : $record->pullableServices($project),
             max(60, (int) config('docker-overview.update_wait_seconds', 600)),
+            $record->versionMoves($project),
+            [...$group['config_files'], ...$group['env_files']],
         );
     }
 

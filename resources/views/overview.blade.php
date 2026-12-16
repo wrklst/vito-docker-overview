@@ -1,4 +1,5 @@
 @php
+    use App\Vito\Plugins\Wrklst\VitoDockerOverview\Control\SafeUpdate;
     use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerAction;
     use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
     use App\Vito\Plugins\Wrklst\VitoDockerOverview\Urls;
@@ -12,6 +13,9 @@
     $digest = fn (?string $value): string => $value ? substr($value, 0, 19).'…' : '–';
 
     // How the state of an image reads in the list: label, colour and the sentence behind it.
+    $updateQuestion = fn (string $project, string $server, array $moves): string => "Update {$project} on {$server}?\n\n"
+        .($moves === [] ? '' : "New versions:\n".collect($moves)->map(fn (array $move): string => Str::afterLast($move['image'], '/')." {$move['from']} → {$move['to']}")->unique()->implode("\n")."\n\n")
+        .'The project is saved first, updated as a whole, migrated and checked. If it does not come up again, it goes back to what it was, with its data.';
     $updateBadge = function (array $container): array {
         return match ($container['update']) {
             DockerServer::OUTDATED => ['Newer image', 'warn', 'The registry has a newer image for the tag '.$container['tag'].'. "Update" installs it: the project is pulled and brought up again.'],
@@ -68,9 +72,9 @@
             </form>
             @if ($bulk > 0)
                 <form method="POST" action="{{ Urls::updateAll($back) }}"
-                      data-confirm="{{ "Pull the newer images of {$bulk} ".Str::plural('project', $bulk).' and bring '.($bulk === 1 ? 'it' : 'them')." up again?\n\nContainers whose image changed are recreated and are away for a moment. Projects you took out of this are left alone." }}">
+                      data-confirm="{{ "Update {$bulk} ".Str::plural('project', $bulk)."?\n\n".($bulkMoves->isNotEmpty() ? "New versions:\n".$bulkMoves->take(15)->implode("\n").($bulkMoves->count() > 15 ? "\n… and ".($bulkMoves->count() - 15).' more' : '')."\n\n" : '').'Each project is saved first, updated, migrated and checked. One that does not come up again goes back to what it was, with its data. Projects set to "Manual only" are left alone.' }}">
                     @csrf
-                    <button class="btn btn-primary" type="submit">Update all projects ({{ $bulk }})</button>
+                    <button class="btn btn-primary" type="submit">Update all ({{ $bulk }})</button>
                 </form>
             @endif
         </div>
@@ -84,12 +88,12 @@
         <div class="stat"><b>{{ $counts['containers'] }}</b><span class="muted">{{ Str::plural('container', $counts['containers']) }} on {{ $counts['servers'] }} {{ Str::plural('server', $counts['servers']) }}</span></div>
         <div class="stat"><b>{{ $counts['running'] }}</b><span class="muted">running</span></div>
         <div class="stat"><b>{{ $counts['problems'] }}</b><span class="muted">{{ $counts['problems'] === 1 ? 'needs' : 'need' }} a look</span></div>
-        <div class="stat"><b>{{ $counts['outdated'] }}</b><span class="muted">{{ Str::plural('project', $counts['outdated']) }} with newer images</span></div>
+        <div class="stat"><b>{{ $counts['outdated'] }}</b><span class="muted">{{ Str::plural('project', $counts['outdated']) }} to update</span></div>
         <div class="stat"><b>{{ $counts['versions'] }}</b><span class="muted">{{ Str::plural('image', $counts['versions']) }} with a newer version</span></div>
     </div>
 
     <nav class="tabs" aria-label="Filter containers">
-        @foreach (['all' => 'All', 'outdated' => "Newer images ({$counts['outdated']})", 'problems' => "Need a look ({$counts['problems']})", 'failed' => "Could not be checked ({$counts['failed']})"] as $key => $label)
+        @foreach (['all' => 'All', 'outdated' => "Updates ({$counts['outdated']})", 'problems' => "Need a look ({$counts['problems']})", 'failed' => "Could not be checked ({$counts['failed']})"] as $key => $label)
             <a href="{{ Urls::index(($key === 'all' ? [] : ['show' => $key]) + $keep) }}" @if ($filter === $key) aria-current="page" @endif>{{ $label }}</a>
         @endforeach
     </nav>
@@ -178,6 +182,7 @@
                             <span class="badge {{ $group['running'] === $count ? 'ok' : 'plain' }}">{{ $group['running'] }} of {{ $count }} running</span>
                             @if ($group['problems'] > 0) <span class="badge bad">{{ $group['problems'] }} {{ $group['problems'] === 1 ? 'needs' : 'need' }} a look</span> @endif
                             @if ($group['outdated'] !== []) <span class="badge warn">{{ count($group['outdated']) }} newer {{ Str::plural('image', count($group['outdated'])) }}</span> @endif
+                            @if ($group['moves'] !== []) <span class="badge warn">{{ count($group['moves']) }} newer {{ Str::plural('version', count($group['moves'])) }}</span> @endif
                             @if ($did?->isRunning()) <span class="badge info">{{ $did->isWaiting() ? 'Waiting for its turn…' : ($did->action === 'update' ? 'Updating…' : 'Restarting…') }}</span>
                             @elseif ($did?->status === DockerAction::FAILED || ($did?->status === DockerAction::RUNNING)) <span class="badge bad">{{ $did->action === 'update' ? 'Update failed' : 'Restart failed' }}</span>
                             @endif
@@ -187,13 +192,13 @@
                         </div>
                         @if ($project && $row['canManage'])
                             <div class="actions">
-                                {{-- Visible in the list, not only in a detail: which projects "Update all projects" leaves alone. --}}
+                                {{-- Visible in the list, not only in a detail: which projects "Update all" leaves alone. --}}
                                 @if ($group['canUpdate'])
                                     <form method="POST" action="{{ Urls::project($server->id, $project, 'bulk', $back) }}">
                                         @csrf
                                         <input type="hidden" name="exclude" value="{{ $group['manual'] ? 0 : 1 }}">
                                         <button class="btn btn-small toggle {{ $group['manual'] ? 'off' : 'on' }}" type="submit" aria-pressed="{{ $group['manual'] ? 'false' : 'true' }}"
-                                                title="{{ $group['manual'] ? 'Only updated on its own. Click to include it in "Update all projects" again.' : 'Updated by "Update all projects". Click to update this project only by hand.' }}"
+                                                title="{{ $group['manual'] ? 'Only updated on its own. Click to include it in "Update all" again.' : 'Updated by "Update all". Click to update this project only by hand.' }}"
                                                 aria-label="{{ $project }}: {{ $group['manual'] ? 'manual updates only, include in bulk updates' : 'included in bulk updates, switch to manual only' }}">
                                             {{ $group['manual'] ? 'Manual only' : 'Included' }}
                                         </button>
@@ -206,10 +211,10 @@
                                 </form>
                                 @if ($group['canUpdate'])
                                     <form method="POST" action="{{ Urls::project($server->id, $project, 'update', $back) }}"
-                                          data-confirm="{{ "Pull the images of {$project} on {$server->name} and bring it up again?\n\nThis runs \"docker compose pull\" and \"docker compose up -d\" with the compose files as they are on the server. Containers whose image or settings changed are recreated and are away for a moment." }}">
+                                          data-confirm="{{ $group['waiting'] ? $updateQuestion($project, $server->name, $group['moves']) : "Pull the images of {$project} on {$server->name} and bring it up again?\n\nContainers whose image or settings changed are recreated and are away for a moment." }}">
                                         @csrf
-                                        <button class="btn btn-small {{ $group['outdated'] !== [] ? 'btn-primary' : '' }}" type="submit" @disabled($group['busy'])
-                                                title="{{ $group['outdated'] !== [] ? 'Installs the newer '.Str::plural('image', count($group['outdated'])).' of this project: pull, then up.' : 'Pulls the images of this project and brings it up again. No newer image is known right now.' }}">{{ $group['outdated'] !== [] ? 'Update' : 'Pull and up' }}</button>
+                                        <button class="btn btn-small {{ $group['waiting'] ? 'btn-primary' : '' }}" type="submit" @disabled($group['busy'])
+                                                title="{{ $group['waiting'] ? 'Installs what is newer for this project.' : 'Pulls the images of this project and brings it up again. Nothing newer is known right now.' }}">{{ $group['waiting'] ? 'Update' : 'Pull and up' }}</button>
                                     </form>
                                 @endif
                             </div>
@@ -272,7 +277,8 @@
                                 <span class="cell mono">{{ $container['ports'] === [] ? '–' : implode(' ', $container['ports']) }}</span>
                                 <span class="cell">
                                     <span class="badge {{ $updateClass }}" title="{{ $updateText }}">{{ $updateLabel }}</span>
-                                    @if ($container['newest']) <span class="badge info" title="A newer version tag of the same kind exists at the registry. To move to it, change the tag in the compose file on the server{{ $group['config_files'] !== [] ? ' ('.implode(', ', $group['config_files']).')' : '' }}, then press &quot;Pull and up&quot; of the project. That step is yours: a new version can need more than a new image.">{{ $container['newest'] }} available</span> @endif
+                                    @if ($container['moves_to']) <span class="badge warn" title="&quot;Update&quot; moves the compose file from {{ $container['tag'] }} to this version and brings the project up with it.">→ {{ $container['moves_to'] }}</span>
+                                    @elseif ($container['newest']) <span class="badge info" title="{{ SafeUpdate::isStore((string) $container['image']) ? 'The next major version of a database does not read the files of this one: it needs a dump and a restore by hand, so &quot;Update&quot; does not go there.' : 'Not moved from here: the version is not one this project can be moved to. Change it in the compose file, then pull and up.' }}">{{ $container['newest'] }} by hand</span> @endif
                                 </span>
                                 <span class="rowtools">
                                     @if ($row['canManage'])
@@ -282,9 +288,9 @@
                                             <button class="btn btn-small" type="submit" @disabled($container['busy']) aria-label="Restart {{ $name }}">Restart</button>
                                         </form>
                                         {{-- Where one looks for it: next to the container that has a newer image. A project is updated as a whole. --}}
-                                        @if ($project && $group['canUpdate'] && $container['update'] === DockerServer::OUTDATED)
+                                        @if ($project && $group['canUpdate'] && ($container['update'] === DockerServer::OUTDATED || $container['moves_to']))
                                             <form method="POST" action="{{ Urls::project($server->id, $project, 'update', $back) }}"
-                                                  data-confirm="{{ "Update {$project} on {$server->name}?\n\nA compose project is updated as a whole: the newer images are pulled and the project is brought up again (\"docker compose pull\", \"docker compose up -d\"). Containers whose image changed are recreated and are away for a moment." }}">
+                                                  data-confirm="{{ $updateQuestion($project, $server->name, $group['moves']) }}">
                                                 @csrf
                                                 <button class="btn btn-small btn-primary" type="submit" @disabled($group['busy']) aria-label="Update {{ $project }}, which {{ $name }} belongs to">Update</button>
                                             </form>

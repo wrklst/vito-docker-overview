@@ -120,7 +120,7 @@ test('actions take write access to the project, reading does not', function (): 
     $this->actingAs($member);
 
     $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertDontSee('>Logs</a>', false)
-        ->assertDontSee('Restart all')->assertDontSee('>Pull and up</button>', false)->assertDontSee('data-confirm', false)->assertDontSee('Update all projects (')->assertDontSee('aria-pressed', false);
+        ->assertDontSee('Restart all')->assertDontSee('>Pull and up</button>', false)->assertDontSee('data-confirm', false)->assertDontSee('Update all ( (')->assertDontSee('aria-pressed', false);
 
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'restart'))->assertForbidden();
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'stop'))->assertForbidden();
@@ -139,19 +139,19 @@ test('actions take write access to the project, reading does not', function (): 
 
 test('the owner sees the actions, each disruptive one with a question first', function (): void {
     $html = $this->get(Urls::index())->assertOk()
-        ->assertSee('Restart all')->assertSee('Pull and up')->assertSee('Update all projects (1)')->assertSee('Included')
+        ->assertSee('Restart all')->assertSee('Pull and up')->assertSee('Update all (1)')->assertSee('Included')
         ->getContent();
 
     // Where one looks for it: the project with a newer image says "Update", and so does the row of that container.
-    expect($html)->toContain('>Update</button>')->toContain('A compose project is updated as a whole')
+    expect($html)->toContain('>Update</button>')->toContain('updated as a whole, migrated and checked')
         ->and(substr_count($html, '>Update</button>'))->toBeGreaterThanOrEqual(2);
 
     expect($html)
         ->toContain('data-confirm="Restart calendar-app-1 on apps-one?"')
         ->toContain('data-confirm="Stop calendar-app-1 on apps-one?')
         ->toContain('data-confirm="Restart all 3 containers of calendar on apps-one?')
-        ->toContain('data-confirm="Pull the images of calendar on apps-one and bring it up again?')
-        ->toContain('data-confirm="Pull the newer images of 1 project and bring it up again?')
+        ->toContain('data-confirm="Update calendar on apps-one?')
+        ->toContain('data-confirm="Update 1 project?')
         // A stopped container can be started; that needs no question.
         ->toContain(e(Urls::container($this->server->id, 'tracker', 'start')))
         ->not->toContain(e(Urls::container($this->server->id, 'tracker', 'stop')))
@@ -329,7 +329,7 @@ test('update all projects updates every project with a newer image except those 
 
     $this->post(Urls::project($this->server->id, 'helpdesk', 'bulk'), ['exclude' => 1])->assertRedirect(Urls::index());
 
-    $this->get(Urls::index())->assertOk()->assertSee('Update all projects (1)')->assertSee('Manual only')->assertSee('Included');
+    $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('Manual only')->assertSee('Included');
 
     $this->post(Urls::updateAll())->assertRedirect(Urls::index());
 
@@ -479,4 +479,45 @@ test('actions on the same server run one after the other, in the order they were
     (new RunActionJob($elsewhere->id))->handle(app(Operator::class));
 
     expect($elsewhere->refresh()->status)->toBe(DockerAction::DONE)->and($busy->refresh()->started_at)->toBeNull();
+});
+
+test('an update moves pinned versions, databases only within their major version', function (): void {
+    $this->record->update(['updates' => [
+        'ghcr.io/example/calendar:v4.20.3' => dkoUpdate(DockerServer::CURRENT, ['newer' => ['v4.21.0', 'v4.20.9'], 'newest' => 'v4.21.0']),
+        'postgres:18' => dkoUpdate(DockerServer::CURRENT, ['newer' => ['19'], 'newest' => '19']),
+    ]]);
+
+    $moves = $this->record->versionMoves('calendar');
+    expect(collect($moves)->pluck('to')->unique()->values()->all())->toBe(['v4.21.0'])
+        ->and(collect($moves)->pluck('image')->unique()->values()->all())->toBe(['ghcr.io/example/calendar']);
+
+    // Nothing but a newer version is waiting, and that is enough for "Update" and "Update all".
+    $html = $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('→ v4.21.0')->assertSee('v4.20.3 → v4.21.0')->assertSee('Updates (1)')->getContent();
+    expect($html)->toContain('>Update</button>');
+
+    $script = resolve(Operator::class)->script($this->record, 'project', 'calendar', 'update');
+    expect($script)->toContain("'ghcr.io/example/calendar' 'v4.20.3' 'v4.21.0'")->toContain("FILES=('/srv/calendar/docker-compose.yml'")
+        ->not->toContain("move_version 'postgres'")
+        // A search that ends early would count as a failure of what it reads from.
+        ->and(preg_match('/compose config --images[^\n]*\|\s*grep -q/', (string) $script))->toBe(0);
+
+    $this->post(Urls::updateAll())->assertRedirect();
+    expect(DockerAction::query()->sole())->target->toBe('calendar')->action->toBe('update');
+
+    config(['docker-overview.move_versions' => false]);
+    expect($this->record->versionMoves('calendar'))->toBe([]);
+});
+
+test('a database moves to a newer version of the same major version, and its next one is marked as work by hand', function (): void {
+    $listing = fn (string $image, array $newer): DockerServer => tap($this->record)->update([
+        'containers' => [['name' => 'shop-db-1', 'project' => 'shop', 'service' => 'db', 'image' => $image, 'image_id' => 'x', 'state' => 'running', 'config_files' => ['/srv/shop/compose.yml'], 'working_dir' => '/srv/shop']],
+        'updates' => [$image => dkoUpdate(DockerServer::CURRENT, ['newer' => $newer, 'newest' => $newer[0]])],
+    ]);
+
+    expect($listing('postgres:16.3', ['18.1', '17.2', '16.6', '16.4'])->versionMoves('shop'))->toBe(['db' => ['image' => 'postgres', 'from' => '16.3', 'to' => '16.6']])
+        ->and($listing('postgres:16', ['18', '17'])->versionMoves('shop'))->toBe([])
+        ->and($listing('redis:7.2.0-alpine', ['8.0.1-alpine', '7.4.1-alpine'])->versionMoves('shop')['db']['to'])->toBe('7.4.1-alpine')
+        ->and($listing('localhost:5000/shop/db:1.0.0', ['1.1.0'])->versionMoves('shop')['db']['image'])->toBe('localhost:5000/shop/db')
+        // An image that is pinned by its digest stays.
+        ->and($listing('nginx:1.27.0@sha256:'.str_repeat('a', 64), ['1.27.5'])->versionMoves('shop'))->toBe([]);
 });

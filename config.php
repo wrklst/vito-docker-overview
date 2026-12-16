@@ -7,6 +7,11 @@ return [
     // How old the answer of the registries may get before the scheduled check asks them again. "Check now" always asks.
     'update_check_interval_hours' => 24,
 
+    // Whether an update also moves a project to a newer version its compose files pin: "nginx:1.27.0" becomes
+    // "nginx:1.27.5" there. Databases only move within their major version. Set to false to only pull newer images of
+    // the versions as they are written.
+    'move_versions' => true,
+
     // How many seconds a project gets after an update to be up, with every health check healthy, before the
     // update is rolled back: its previous images, databases and mounted directories return.
     'update_wait_seconds' => 600,
