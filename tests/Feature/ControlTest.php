@@ -447,6 +447,24 @@ test('a container that ends right after it was started makes the start a failed 
         ->and($action->log)->toContain('It does not run after this: its state is "exited", exit code 3.');
 });
 
+test('a container that runs to its end without an error is no failed restart', function (string $policy, int $code, string $status, string $says): void {
+    Notifier::shouldReceive('send')->times($status === DockerAction::FAILED ? 1 : 0);
+    // Such as a service that only holds what others share: compose creates it all the same, and it ends at once.
+    $parts = dkoServerParts();
+    $parts['containers'][0] = dkoContainer('calendar-app-1', 'ghcr.io/example/calendar:v4.20.3', ['project' => 'calendar', 'service' => 'app', 'state' => 'exited', 'exit_code' => $code, 'finished_at' => '2026-12-14T07:07:51Z', 'restart_policy' => $policy]);
+    $this->record->update(['containers' => collect($this->record->containers)->map(fn (array $container): array => $container['name'] === 'calendar-app-1' ? [...$container, 'state' => 'exited'] : $container)->all()]);
+    SSH::fake("###dko:step:restart\ncalendar-app-1\n\n###dko:end\n".dkoListing($parts));
+
+    $action = RunActionJob::start($this->server, 'container', 'calendar-app-1', 'restart');
+    (new RunActionJob($action->id))->handle(app(Operator::class));
+
+    expect($action->refresh())->status->toBe($status)->and($action->log)->toContain($says);
+})->with([
+    'finished' => ['no', 0, DockerAction::DONE, 'It ran to its end without an error'],
+    'meant to keep running' => ['always', 0, DockerAction::FAILED, 'It does not run after this'],
+    'ended with an error' => ['no', 3, DockerAction::FAILED, 'It does not run after this'],
+]);
+
 test('actions on the same server run one after the other, in the order they were asked for', function (): void {
     $this->post(Urls::project($this->server->id, 'calendar', 'update'))->assertRedirect();
     $this->post(Urls::project($this->server->id, 'helpdesk', 'restart'))->assertRedirect();

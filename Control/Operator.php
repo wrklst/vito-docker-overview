@@ -201,7 +201,10 @@ class Operator
             // "docker start" is content when the container was started, also when it ended at once.
             $target = $action->scope === DockerAction::CONTAINER ? $record->container($action->target) : null;
 
-            if ($ok && $target !== null && ($target['state'] ?? '') !== 'running') {
+            if ($ok && $target !== null && DockerServer::hasFinished($target)) {
+                // Such as a service that only holds what others in the compose file share.
+                $log .= "\n".'It ran to its end without an error and is not meant to keep running.';
+            } elseif ($ok && $target !== null && ($target['state'] ?? '') !== 'running') {
                 $ok = false;
                 $log .= "\n".'It does not run after this: its state is "'.($target['state'] ?? 'unknown').'", exit code '.($target['exit_code'] ?? '?').'. Look at the log of the container.';
             }

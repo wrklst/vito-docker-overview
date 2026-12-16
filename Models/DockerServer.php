@@ -211,6 +211,19 @@ class DockerServer extends Model
     }
 
     /**
+     * A container that did its work and left without an error, and that nothing starts again.
+     *
+     * @param  array<string, mixed>  $container
+     */
+    public static function hasFinished(array $container): bool
+    {
+        return ($container['state'] ?? '') === 'exited'
+            && is_numeric($container['exit_code'] ?? null) && (int) $container['exit_code'] === 0
+            && in_array($container['restart_policy'] ?? null, ['no', '', null], true)
+            && ! self::hasProblem($container);
+    }
+
+    /**
      * The compose projects that have a newer image waiting for a tag they name, by project name.
      *
      * @return array<string, list<string>> Project => the images that have a newer one.

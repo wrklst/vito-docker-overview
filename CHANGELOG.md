@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Fixed: restarting or starting a container that only runs to its end, such as a compose service that holds nothing but
+  what others share, was shown as failed and sent a notification, although it ended without an error. It now counts as
+  done and says so. A container that is meant to keep running, or that ends with an error, still counts as failed.
+
 ## 0.3.0
 
 - **"Update all" updates everything that has something newer**, also versions that are pinned in a compose file:

@@ -37,7 +37,7 @@
             $container['state'] === 'exited' && $container['problem'] => ['Exited ('.$container['exit_code'].')', 'bad'],
             // Ran to its end by itself and is not meant to be restarted: a one-off of the project, such as a migration
             // or a service that only exists for others to inherit from. That is not a container somebody stopped.
-            $container['state'] === 'exited' && (int) $container['exit_code'] === 0 && in_array($container['restart_policy'], ['no', '', null], true) => ['Finished', 'plain'],
+            DockerServer::hasFinished($container) => ['Finished', 'plain'],
             $container['state'] === 'exited' => ['Stopped', 'plain'],
             default => [ucfirst((string) $container['state']), $container['problem'] ? 'bad' : 'plain'],
         };

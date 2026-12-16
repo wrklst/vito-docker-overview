@@ -2,7 +2,7 @@
     "$schema": "https://raw.githubusercontent.com/vitodeploy/plugins/main/schema/manifest.schema.json",
     "name": "wrklst/vito-docker-overview",
     "description": "See the Docker containers of all VitoDeploy servers, whether their images have updates, and restart or update them.",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "type": "vito-plugin",
     "license": "AGPL-3.0-only",
     "keywords": [
