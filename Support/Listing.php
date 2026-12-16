@@ -50,24 +50,32 @@ class Listing
             $moves = $canUpdate ? $record->versionMoves($name) : [];
             $containers = array_map(fn (array $container): array => [...$container, 'moves_to' => $moves[(string) ($container['service'] ?? '')]['to'] ?? null], $containers);
 
+            // A one-off of a compose project is no service. It is shown only where there is nothing else, or where somebody
+            // stopped it here, who then wants to find it again.
+            $shown = array_values(array_filter($containers, fn (array $container): bool => $name === '' || ! DockerServer::isOneOff($container) || $container['action']?->action === 'stop')) ?: $containers;
+            $waiting = $outdated !== [] || $moves !== [];
+            $fine = ! collect($shown)->contains(fn (array $container): bool => ! self::isFine($container));
+
             $groups[] = [
                 'project' => $group['project'],
                 'working_dir' => $group['working_dir'],
                 'config_files' => $group['config_files'],
                 'containers' => $containers,
+                'shown' => $shown,
                 'running' => count(array_filter($containers, fn (array $container): bool => $container['state'] === 'running')),
                 'problems' => count(array_filter($containers, fn (array $container): bool => $container['problem'])),
                 'outdated' => $outdated,
                 // Service => the version an update moves it to, by changing the tag the compose files name.
                 'moves' => $moves,
                 // Whether an update has something to do here.
-                'waiting' => $outdated !== [] || $moves !== [],
+                'waiting' => $waiting,
                 'canUpdate' => $canUpdate,
                 'manual' => $name !== '' && $record->isManual($name),
                 'busy' => $busy,
                 'action' => $action,
+                'failure' => self::failure($action, $fine && ! ($action?->action === 'update' && $waiting && $canUpdate)),
                 // Whether "Update all" would update this one.
-                'inBulk' => $canManage && $canUpdate && ($outdated !== [] || $moves !== []) && ! $busy && ! $record->isManual($name),
+                'inBulk' => $canManage && $canUpdate && $waiting && ! $busy && ! $record->isManual($name),
             ];
         }
 
@@ -75,15 +83,26 @@ class Listing
     }
 
     /**
-     * The same server with only the projects a filter lets through.
+     * Whether a container is as it should be: it runs and nothing is wrong with it, or it did its work and left.
      *
-     * @param  array{server: Server, record: ?DockerServer, canManage: bool, groups: list<array<string, mixed>>}  $row
-     * @param  callable(array<string, mixed>): bool  $keep
-     * @return array{server: Server, record: ?DockerServer, canManage: bool, groups: list<array<string, mixed>>}
+     * @param  array<string, mixed>  $container
      */
-    public static function only(array $row, callable $keep): array
+    private static function isFine(array $container): bool
     {
-        return [...$row, 'groups' => array_values(array_filter($row['groups'], $keep))];
+        return DockerServer::hasFinished($container) || (($container['state'] ?? '') === 'running' && ! DockerServer::hasProblem($container));
+    }
+
+    /**
+     * The last action, if it failed and that still matters. One that failed while everything is fine by now is only
+     * told for an hour: nobody has to do anything about it.
+     */
+    private static function failure(?DockerAction $action, bool $settled): ?DockerAction
+    {
+        if ($action === null || $action->isRunning() || $action->status === DockerAction::DONE) {
+            return null;
+        }
+
+        return $settled && ($action->finished_at ?? $action->created_at)?->lt(now()->subHour()) ? null : $action;
     }
 
     /**
@@ -116,6 +135,7 @@ class Listing
             'image_labels' => $image['labels'] ?? [],
             'platform' => $image['platform'] ?? null,
             'action' => $action,
+            'failure' => self::failure($action, self::isFine($container)),
             'busy' => (bool) $action?->isRunning() || (bool) $projectAction?->isRunning(),
         ];
     }

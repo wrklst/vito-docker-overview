@@ -224,6 +224,21 @@ class DockerServer extends Model
     }
 
     /**
+     * A finished container that was done within minutes: a migration, or an entry of the compose file that only holds
+     * what others share. A service somebody stopped can look finished too, but it ran for longer.
+     *
+     * @param  array<string, mixed>  $container
+     */
+    public static function isOneOff(array $container): bool
+    {
+        if (! self::hasFinished($container) || blank($container['started_at'] ?? null) || blank($container['finished_at'] ?? null)) {
+            return false;
+        }
+
+        return abs(Carbon::parse($container['started_at'])->diffInSeconds(Carbon::parse($container['finished_at']))) < 300;
+    }
+
+    /**
      * The compose projects that have a newer image waiting for a tag they name, by project name.
      *
      * @return array<string, list<string>> Project => the images that have a newer one.

@@ -8,20 +8,17 @@ manages, and where one wants to see them without logging in to each server.
 
 ## What it does
 
-- Lists the containers of every server you have access to, by server and compose project. Containers that were not
-  started by compose are a group of their own. Servers with newer images waiting come first.
-- Shows for each container its image and tag, the version the image states about itself
-  (`org.opencontainers.image.version`), state and health, how long it has been up, CPU and memory, published ports;
-  opened, also the restart policy, how often Docker restarted it, when the image was built and what it says about
-  itself.
-- Shows for each server the versions of Docker and Compose and what images, containers, volumes and the build cache
-  take of the disk.
-- Adds an entry **Docker** to Vito's main navigation, with the number of projects that have a newer image waiting,
+- Shows one card per compose project, by server, with a line per service: its name, its version, whether it runs, and
+  buttons for its log, restart and stop or start. Containers that were not started by compose share a card.
+- Says what can be updated where it can be updated: "v4.20.3 → v4.21.0" on the service and **Update** on the card.
+  Where nothing has to be done, nothing is shown. What else is known (digests, ports, use of CPU and memory, newer major
+  versions of a database) is in the [API](#api).
+- Leaves out what is no service: a container that ended by itself right after it started, such as a migration or an
+  entry of the compose file that only holds what others share.
+- Adds an entry **Docker** to Vito's main navigation, with the number of projects that can be updated,
   and an entry **Docker** to the menu of every server, after "Services". The first opens all servers, the second
   that server, both inside Vito's layout.
-- Filters: everything, projects with newer images, containers that need a look (unhealthy, restarting, ended with
-  an error), servers that could not be checked.
-- Lists every server every hour, and on demand with "Check all now" or per server.
+- Lists every server every hour, and on demand with "Check for updates".
 - Shows the status inside Vito: the **Features** page of a server has a line on its containers, and the action
   **Status** lists its projects.
 - Sends a message to the notification channels of the project when a check finds a newer image that was not
@@ -41,18 +38,17 @@ the registry itself, with one HEAD request and without signing in, which works f
 registry refuses Vito (a private image) or Vito may not ask it (a registry on the server's own network), the server
 asks with the sign-in it has (`docker buildx imagetools inspect --raw`). Nothing is pulled. For images of several
 architectures the digest of the index is compared, which is the one Docker records. The state is "Newer image",
-"Current" or "Unknown" with the reason. **Update** installs a newer image: the button of the project, or the one in
-the row of the container, pulls the project and brings it up again (it reads "Pull and up" while no newer image is
-known).
+"Current" or "Unknown" with the reason; the page only tells the first. **Update** pulls the project and brings it up
+again.
 
 **A newer version.** Where a tag is a version (`v4.20.3`, `2.7.1`, `18`, `8-alpine`, `v6.2.0-arm`), the tags of the
 registry are searched for newer ones of the same kind: the same prefix, the same suffix and as many numbers. They
-are shown as "→ v4.21.0", and **Update** moves the project there: it writes the new version into the compose file (or
+are shown as "v4.20.3 → v4.21.0", and **Update** moves the project there: it writes the new version into the compose file (or
 into the variable of the `.env` that holds it) and brings the project up with it. If the project does not come up, the
 old version goes back into the file together with the images and the data.
 
 - A **database** (PostgreSQL, MySQL, MariaDB, Redis, MongoDB and their kin) only moves within its major version, 16.3 to
-  16.6. The next major version does not read the files of the one before; it is shown as "19 by hand".
+  16.6. The next major version does not read the files of the one before, so the page does not offer it.
 - A version that is not written in the files the project is started from (it comes from an `extends` in another file,
   for example) stays as it is, and the log of the update says so. The other services are updated all the same.
 - An image that is pinned by its digest stays.
@@ -70,22 +66,24 @@ old version goes back into the file together with the images and the data.
 - A container that names its image by digest is **pinned**.
 
 What the registries said is stored with its time. The hourly listing asks them again when their answer is older
-than a day; "Check" and "Check all now" always ask. A registry that fails leaves the state "Unknown" and says why;
+than a day; "Check for updates" always asks. A registry that fails leaves the state "Unknown" and says why;
 it never breaks the page. A registry that limits requests (HTTP 429) is left alone until the time it names, or for
 an hour, also by later checks, and what was known about its images before stays, marked with its time.
 
 ## Control
 
 - **Restart**, **Stop**, **Start** for a container.
-- **Restart all** for a compose project (`docker compose restart`).
-- **Pull and up** for a compose project updates it the careful way, see "How a project is updated" below: the new
+- **Restart** for a compose project (`docker compose restart`).
+- **Update** for a compose project updates it the careful way, see "How a project is updated" below: the new
   images first, a checked backup of its databases, then the change, and a way back for images and data when the
   project does not come up healthy. Compose is called with the directory and the files the project was started
   from, as it records them in the labels of its containers.
 - **Update all** does this for every project that has anything newer waiting, an image or a version, after a question
   that lists the new versions. Projects of one server run one after the other. A project that does not come up again
-  goes back to what it was and is shown as failed; the others go on. Each project has a button "Included" or "Manual
-  only" that takes it out.
+  goes back to what it was and is shown as failed; the others go on. "Leave out of Update all" in the menu of a
+  project (⋯) takes it out.
+- **Apply compose file**, in the same menu while nothing newer is waiting, runs the same routine: for a compose file
+  that was changed on the server.
 - **Logs** (for those who may manage the server) shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
   moment, with a refresh. Nothing of it is stored in Vito.
 
@@ -101,7 +99,7 @@ verified, the images the project ran on before, and the backups of updates befor
 
 ## How a project is updated
 
-"Pull and up" follows the routine one writes by hand for an application that holds data:
+"Update" follows the routine one writes by hand for an application that holds data:
 
 1. **Pull.** The new images are fetched while everything keeps running. If the pull fails, or no container would
    get another image, nothing is stopped and nothing changes.
@@ -146,7 +144,7 @@ in `.vito/migrate` if it matters), and a major upgrade of a database engine need
 - VitoDeploy 4.x
 - Docker on the server. The SSH user of the server is tried first; where that user may not talk to Docker,
   `sudo -n docker` is used, which needs sudo without a password, as Vito's own user has it.
-- For "Pull and up": the compose plugin (`docker compose`), and compose files that still are where the project was
+- For updates: the compose plugin (`docker compose`), and compose files that still are where the project was
   started from.
 - For private images and registries on the server's own network: `docker buildx` on the server, which Docker's own
   packages install. Public images need nothing on the server; Vito asks their registries itself.
@@ -189,7 +187,7 @@ includes the environment of the containers, where passwords live. It travels to 
 dropped when the answer is read, and is neither stored nor written to Vito's logs. What a command printed as an
 error is shown as the reason why a server could not be read.
 
-The question for updates, once a day and on "Check", only for images whose registry refused Vito or is not public:
+The question for updates, once a day and on "Check for updates", only for images whose registry refused Vito or is not public:
 
 ```sh
 docker buildx version
@@ -282,8 +280,8 @@ from the Features of every server. Set `vito_navigation` to `false` to leave Vit
 ## Who can see what
 
 The overview shows the servers of all projects the signed-in user is a member of, with any role: listing containers
-only reads. Servers of other projects are neither shown nor can they be checked. Restart, stop, start, "Pull and
-up", the switch for bulk updates and the log of a container take the role owner or admin in the project of the
+only reads. Servers of other projects are neither shown nor can they be checked. Restart, stop, start, update,
+the switch for bulk updates and the log of a container take the role owner or admin in the project of the
 server.
 
 ## Security
@@ -291,7 +289,7 @@ server.
 What the plugin does on your behalf, and where its limits are.
 
 - **Who may do what.** Reading the overview takes membership of the project the server belongs to. Restart, stop,
-  start, "Pull and up" and the log of a container take what Vito asks for managing the server (owner or admin). The
+  start, update and the log of a container take what Vito asks for managing the server (owner or admin). The
   API uses Vito's own tokens: `read` for the listing and the checks, `write` for actions, and the log additionally
   needs a user who may manage the server. Forms carry Vito's CSRF token.
 - **What goes into a command.** Only names of containers and projects that the last listing of that server
@@ -322,7 +320,7 @@ What the plugin does on your behalf, and where its limits are.
 
 ## Limitations
 
-- "Pull and up" runs compose with the files as they are on the server. If someone changed them since the project was
+- "Update" and "Apply compose file" run compose with the files as they are on the server. If someone changed them since the project was
   started, those changes are applied too.
 - While a project is updated its application is down: from the stop until the new containers are healthy.
 - Compose files that need more than compose records in its labels (profiles, variables from the shell that started

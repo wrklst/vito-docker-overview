@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- **The page was redone.** One card per compose project, one line per service: name, version, state, and buttons for
+  log, restart, stop or start. "Update" is on the card when there is something to update, and the service says to which
+  version.
+- Gone from the page, because it looked like work where there is none: figures, filters, paths, ports, CPU and memory,
+  digests, labels such as "Pinned", "Local image", "Unknown" or "19 by hand", and the output of actions that went
+  well. The API still has the data.
+- A container that only ran to its end right after it started (a migration, an entry of the compose file that others
+  inherit from) is no service and is not listed any more.
+- A failed action is shown as one line with the details behind it, and only as long as it matters.
+- The number in Vito's navigation only counts projects that can be updated from here and were not left out.
+
 ## 0.3.1
 
 - Fixed: restarting or starting a container that only runs to its end, such as a compose service that holds nothing but

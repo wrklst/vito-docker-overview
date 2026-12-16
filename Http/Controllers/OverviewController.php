@@ -43,42 +43,17 @@ class OverviewController extends Controller
         }
 
         $actions = Listing::lastActions($servers->pluck('id')->all());
-        $filter = in_array($request->query('show'), ['outdated', 'problems', 'failed'], true) ? $request->query('show') : 'all';
 
         $rows = $servers->map(fn (Server $server): array => Listing::server($server, $records->get($server->id), $actions, $this->canManage($request, $server)));
-        $docker = $rows->filter(fn (array $row): bool => (bool) $row['record']?->hasDocker());
-        // Whether such a server has Docker is not known before its first check is through.
-        $unknown = fn (array $row): bool => $row['record'] === null
-            || ($row['record']->docker_version === null && in_array($row['record']->status, [DockerServer::PENDING, DockerServer::CHECKING], true));
-
-        $visible = match ($filter) {
-            'outdated' => $docker->map(fn (array $row): array => Listing::only($row, fn (array $group): bool => $group['waiting']))->filter(fn (array $row): bool => $row['groups'] !== []),
-            'problems' => $docker->map(fn (array $row): array => Listing::only($row, fn (array $group): bool => $group['problems'] > 0))->filter(fn (array $row): bool => $row['groups'] !== []),
-            'failed' => $rows->filter(fn (array $row): bool => $row['record']?->status === DockerServer::FAILED),
-            // In the list of all servers those without Docker are counted and left out. Asked for by itself, a
-            // server is shown whatever it has, so it can say that it has no Docker.
-            default => $only ? $rows : $rows->reject(fn (array $row): bool => $row['record']?->status === DockerServer::NO_DOCKER || $unknown($row)),
-        };
-
-        $groups = $docker->flatMap(fn (array $row): array => $row['groups']);
-        $containers = $groups->flatMap(fn (array $group): array => $group['containers']);
+        // In the list of all servers those without Docker are left out, also while nobody knows yet whether they have it.
+        // Asked for by itself, a server is shown whatever it has, so it can say that it has no Docker.
+        $visible = $only ? $rows : $rows->reject(fn (array $row): bool => $row['record'] === null || $row['record']->status === DockerServer::NO_DOCKER
+            || ($row['record']->docker_version === null && in_array($row['record']->status, [DockerServer::PENDING, DockerServer::CHECKING], true)));
+        $groups = $rows->flatMap(fn (array $row): array => $row['groups']);
 
         return $this->page($request, 'overview', [
-            // Servers with newer images waiting first, then by name.
-            'rows' => $visible->sortBy(fn (array $row): array => [collect($row['groups'])->contains(fn (array $group): bool => $group['waiting']) ? 0 : 1, $row['server']->name])->values(),
+            'rows' => $visible->values(),
             'only' => $only,
-            'filter' => $filter,
-            'counts' => [
-                'servers' => $docker->count(),
-                'containers' => $containers->count(),
-                'running' => $containers->where('state', 'running')->count(),
-                'problems' => $containers->where('problem', true)->count(),
-                'outdated' => $groups->filter(fn (array $group): bool => $group['waiting'])->count(),
-                'versions' => $containers->filter(fn (array $container): bool => $container['newest'] !== null)->pluck('image')->unique()->count(),
-                'failed' => $rows->filter(fn (array $row): bool => $row['record']?->status === DockerServer::FAILED)->count(),
-                'unchecked' => $rows->filter($unknown)->count(),
-                'other' => $rows->filter(fn (array $row): bool => $row['record']?->status === DockerServer::NO_DOCKER)->count(),
-            ],
             'checking' => $rows->contains(fn (array $row): bool => $row['record']?->status === DockerServer::CHECKING),
             'acting' => $actions->contains(fn (DockerAction $action): bool => $action->isRunning()),
             'bulk' => $groups->filter(fn (array $group): bool => $group['inBulk'])->count(),
@@ -220,9 +195,13 @@ class OverviewController extends Controller
         return response()->json([
             'servers' => $records->count(),
             'containers' => $records->sum(fn (DockerServer $record): int => count($record->containerList())),
-            // Projects, and containers outside compose, that have a newer image waiting for the tag they name.
-            'outdated' => $records->sum(fn (DockerServer $record): int => count(array_unique([...array_keys($record->outdatedProjects()), ...array_keys(array_filter(array_diff_key($record->groups(), ['' => 1]), fn (array $group): bool => $record->versionMoves((string) $group['project']) !== []))]))
-                + count(array_filter($record->groups()['']['containers'] ?? [], $record->isOutdated(...)))),
+            // Projects an update is waiting for that can be pressed here, without those taken out of "Update all":
+            // the number in the navigation means that there is something to do.
+            'outdated' => $records->sum(fn (DockerServer $record): int => count(array_filter(
+                array_map(strval(...), array_keys(array_diff_key($record->groups(), ['' => 1]))),
+                fn (string $project): bool => $record->canUpdate($project) && ! $record->isManual($project)
+                    && (array_key_exists($project, $record->outdatedProjects()) || $record->versionMoves($project) !== []),
+            ))),
             'problems' => $records->sum(fn (DockerServer $record): int => count($record->problems())),
         ]);
     }
@@ -243,7 +222,7 @@ class OverviewController extends Controller
     {
         $views = dirname(__DIR__, 2).'/resources/views';
         $embed = $request->boolean('embed');
-        // What every address of the page carries on: the frame it runs in, the server it is about, the filter.
+        // What every address of the page carries on: the frame it runs in, the server it is about.
         $keep = array_filter(['embed' => $embed ? 1 : null, 'server' => $request->filled('server') ? $request->integer('server') : null]);
 
         return view()->file("{$views}/{$view}.blade.php", [
@@ -260,7 +239,7 @@ class OverviewController extends Controller
 
     private function back(Request $request, ?string $message = null): RedirectResponse
     {
-        $redirect = redirect()->to(Urls::index($request->only('show', 'embed', 'server')));
+        $redirect = redirect()->to(Urls::index($request->only('embed', 'server')));
 
         return $message === null ? $redirect : $redirect->with('docker-overview.status', $message);
     }

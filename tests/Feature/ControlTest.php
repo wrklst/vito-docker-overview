@@ -57,7 +57,9 @@ test('a restart is queued and the container is shown as being restarted', functi
     expect($action)->scope->toBe('container')->target->toBe('calendar-app-1')->action->toBe('restart')->status->toBe(DockerAction::RUNNING)->user_id->toBe($this->user->id);
     Queue::assertPushed(RunActionJob::class, fn (RunActionJob $job): bool => $job->actionId === $action->id);
 
-    $this->get(Urls::index())->assertOk()->assertSee('Restarting…')->assertSee('http-equiv="refresh"', false);
+    $this->get(Urls::index())->assertOk()->assertSee('Waiting…')->assertSee('http-equiv="refresh"', false);
+    $action->update(['started_at' => now()]);
+    $this->get(Urls::index())->assertOk()->assertSee('Restarting…');
 
     // While it runs, nothing else is started on the container or on its project.
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'stop'))->assertRedirect();
@@ -119,8 +121,9 @@ test('actions take write access to the project, reading does not', function (): 
     $member->update(['current_project_id' => $this->server->project_id]);
     $this->actingAs($member);
 
-    $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertDontSee('>Logs</a>', false)
-        ->assertDontSee('Restart all')->assertDontSee('>Pull and up</button>', false)->assertDontSee('data-confirm', false)->assertDontSee('Update all ( (')->assertDontSee('aria-pressed', false);
+    $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertSee('Running')
+        // Besides the check, which only reads, there is nothing to press.
+        ->assertDontSee('/logs')->assertDontSee('/projects/')->assertDontSee('/containers/')->assertDontSee('data-confirm=', false)->assertDontSee('Update all');
 
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'restart'))->assertForbidden();
     $this->post(Urls::container($this->server->id, 'calendar-app-1', 'stop'))->assertForbidden();
@@ -139,17 +142,16 @@ test('actions take write access to the project, reading does not', function (): 
 
 test('the owner sees the actions, each disruptive one with a question first', function (): void {
     $html = $this->get(Urls::index())->assertOk()
-        ->assertSee('Restart all')->assertSee('Pull and up')->assertSee('Update all (1)')->assertSee('Included')
+        ->assertSee('Apply compose file')->assertSee('Update all (1)')->assertSee('Leave out of "Update all"')
         ->getContent();
 
-    // Where one looks for it: the project with a newer image says "Update", and so does the row of that container.
-    expect($html)->toContain('>Update</button>')->toContain('updated as a whole, migrated and checked')
-        ->and(substr_count($html, '>Update</button>'))->toBeGreaterThanOrEqual(2);
+    // Only the project with something newer has the button.
+    expect(substr_count($html, '>Update</button>'))->toBe(1);
 
     expect($html)
         ->toContain('data-confirm="Restart calendar-app-1 on apps-one?"')
         ->toContain('data-confirm="Stop calendar-app-1 on apps-one?')
-        ->toContain('data-confirm="Restart all 3 containers of calendar on apps-one?')
+        ->toContain('data-confirm="Restart calendar on apps-one?')
         ->toContain('data-confirm="Update calendar on apps-one?')
         ->toContain('data-confirm="Update 1 project?')
         // A stopped container can be started; that needs no question.
@@ -250,14 +252,14 @@ test('a project whose compose files are not known can be restarted, container by
         ->and(app(Operator::class)->script($record, 'project', 'old', 'update'))->toBeNull()
         ->and(app(Operator::class)->script($record, 'project', 'old', 'restart'))->toContain("dk restart 'old-db-1'")->toContain("dk restart 'old-web-1'")->not->toContain('compose');
 
-    $this->get(Urls::index(['server' => $record->server_id]))->assertOk()->assertSee('The compose files of this project are not known.')->assertSee('Restart all')->assertDontSee('Pull and up');
+    $this->get(Urls::index(['server' => $record->server_id]))->assertOk()->assertSee(e(Urls::project($record->server_id, 'old', 'restart', ['server' => $record->server_id])), false)->assertDontSee('Apply compose file')->assertDontSee('>Update</button>', false);
 });
 
 test('an update is run, written to the logs of the server, and the server is read and asked again', function (): void {
     $this->post(Urls::project($this->server->id, 'calendar', 'update'))->assertRedirect(Urls::index());
     $action = DockerAction::query()->sole();
 
-    $this->get(Urls::index())->assertOk()->assertSee('Waiting for its turn…');
+    $this->get(Urls::index())->assertOk()->assertSee('Waiting…');
 
     // The server answers the update, in the words compose 5 used on a real host, and then the new listing.
     $ssh = SSH::fake("###dko:step:pull\n Image postgres:18 Pulling\n 6a1f Pulling fs layer\n 6a1f Downloading [=====>   ] 12MB/90MB\r 6a1f Pull complete\n Image postgres:18 Pulled\n###dko:step:up\n Container calendar-db-1 Recreate\n Container calendar-db-1 Recreated\n Container calendar-db-1 Starting\n Container calendar-db-1 Started\n\n###dko:end\n"
@@ -280,7 +282,7 @@ test('an update is run, written to the logs of the server, and the server is rea
         ->and($this->record->refresh()->updates['postgres:18']['state'])->toBe(DockerServer::CURRENT)
         ->and($this->record->checked_at->diffInSeconds(now()))->toBeLessThan(5);
 
-    $this->get(Urls::index())->assertOk()->assertSee('Pull and up of project calendar')->assertSee('Recreated')->assertDontSee('Updating…')->assertDontSee('http-equiv="refresh"', false);
+    $this->get(Urls::index())->assertOk()->assertDontSee('Recreated')->assertDontSee('failed')->assertDontSee('Updating…')->assertDontSee('http-equiv="refresh"', false);
 });
 
 test('a container that ran before and does not run afterwards makes the action a failed one and the project is notified', function (): void {
@@ -296,7 +298,7 @@ test('a container that ran before and does not run afterwards makes the action a
     expect($action->refresh())->status->toBe(DockerAction::FAILED)
         ->and($action->log)->toContain('Ran before and does not run now: calendar-app-1');
 
-    $this->get(Urls::index())->assertOk()->assertSee('Restart of calendar-app-1 failed')->assertSee('Ran before and does not run now');
+    $this->get(Urls::index())->assertOk()->assertSee('Keeps restarting')->assertSee('Restart failed')->assertSee('Ran before and does not run now');
 });
 
 test('stopping a container is not a failure because it no longer runs, and an action the server refuses is', function (): void {
@@ -329,7 +331,7 @@ test('update all projects updates every project with a newer image except those 
 
     $this->post(Urls::project($this->server->id, 'helpdesk', 'bulk'), ['exclude' => 1])->assertRedirect(Urls::index());
 
-    $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('Manual only')->assertSee('Included');
+    $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('Include in "Update all"')->assertSee('Leave out of "Update all"');
 
     $this->post(Urls::updateAll())->assertRedirect(Urls::index());
 
@@ -371,14 +373,14 @@ test('the log of a container is read from the server and shown, with a refresh a
         // Whatever the container wrote is its log, also something that looks like the plugin's own marker.
         ->assertSee('###dko:end is only text here')
         ->assertSee('Refresh')
-        ->assertSee('Back to the containers');
+        ->assertSee('Back');
 
     $ssh->assertExecutedContains("logs --timestamps --tail 50 'calendar-app-1'");
     expect(ServerLog::query()->count())->toBe(0);
 
     // The number of lines is a number within limits, whatever is sent.
     $ssh = SSH::fake("###dko:logs\n\n###dko:end\n");
-    $this->get(Urls::logs($this->server->id, 'calendar-app-1', ['lines' => '999999; reboot']))->assertOk()->assertSee('The container wrote nothing');
+    $this->get(Urls::logs($this->server->id, 'calendar-app-1', ['lines' => '999999; reboot']))->assertOk()->assertSee('The log is empty.');
     $ssh->assertExecutedContains("--tail 2000 'calendar-app-1'");
     $ssh->assertNotExecutedContains('reboot');
 
@@ -472,7 +474,7 @@ test('actions on the same server run one after the other, in the order they were
 
     // Both are asked for; neither has started.
     expect($first->isWaiting())->toBeTrue()->and($second->isWaiting())->toBeTrue();
-    $this->get(Urls::index())->assertOk()->assertSee('Waiting for its turn…');
+    $this->get(Urls::index())->assertOk()->assertSee('Waiting…');
 
     // The worker picks the second one up first: it is not its turn, so nothing is sent to the server.
     $ssh = SSH::fake("###dko:step:restart\n###dko:end\n".dkoListing());
@@ -510,7 +512,7 @@ test('an update moves pinned versions, databases only within their major version
         ->and(collect($moves)->pluck('image')->unique()->values()->all())->toBe(['ghcr.io/example/calendar']);
 
     // Nothing but a newer version is waiting, and that is enough for "Update" and "Update all".
-    $html = $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('→ v4.21.0')->assertSee('v4.20.3 → v4.21.0')->assertSee('Updates (1)')->getContent();
+    $html = $this->get(Urls::index())->assertOk()->assertSee('Update all (1)')->assertSee('v4.20.3 → v4.21.0')->getContent();
     expect($html)->toContain('>Update</button>');
 
     $script = resolve(Operator::class)->script($this->record, 'project', 'calendar', 'update');

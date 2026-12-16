@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Console\CheckCommand;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Database\SchemaManager;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Http\Middleware\InjectNavigation;
+use App\Vito\Plugins\Wrklst\VitoDockerOverview\Inspector\ServerInspector;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Jobs\InspectServerJob;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerAction;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Models\DockerServer;
@@ -39,43 +40,31 @@ beforeEach(function (): void {
     $this->server->update(['name' => 'apps-one']);
 });
 
-test('the overview lists the containers by compose project with image, version, state and use', function (): void {
+test('the overview shows a card per compose project with its services, their state and what can be updated, and nothing else', function (): void {
     dkoRecord($this->server, ['updates' => [
-        'ghcr.io/example/calendar:v4.20.3' => dkoUpdate(DockerServer::OUTDATED, ['remote_digest' => DKO_NEWER_DIGEST, 'newer' => ['v4.21.0', 'v4.20.5'], 'newest' => 'v4.21.0']),
-        'postgres:18' => dkoUpdate(DockerServer::CURRENT),
+        'ghcr.io/example/calendar:v4.20.3' => dkoUpdate(DockerServer::CURRENT, ['newer' => ['v4.21.0', 'v4.20.5'], 'newest' => 'v4.21.0']),
+        'postgres:18' => dkoUpdate(DockerServer::CURRENT, ['newer' => ['19'], 'newest' => '19']),
+        'redis:8-alpine' => dkoUpdate(DockerServer::OUTDATED),
         'imgproxy-local:latest' => dkoUpdate(DockerServer::LOCAL),
     ], 'updates_checked_at' => now()]);
 
-    $this->get(Urls::index())
+    $html = $this->get(Urls::index())
         ->assertOk()
         ->assertSee('apps-one')
-        ->assertSee('Docker 27.3.1')
-        ->assertSee('Compose 2.29.7')
-        ->assertSee('Images 5.9GB')
-        ->assertSeeInOrder(['calendar', 'calendar-app-1', 'calendar-db-1', 'calendar-redis-1', 'helpdesk', 'helpdesk-rails-1', 'helpdesk-sidekiq-1', 'Containers outside compose', 'imgproxy', 'tracker'])
-        ->assertSee('/srv/helpdesk/compose.yml, /srv/helpdesk/compose.override.yml')
-        ->assertSee('ghcr.io/example/calendar')
-        ->assertSee('v4.20.3')
-        ->assertSee('8-alpine')
-        ->assertSee('Healthy')
-        ->assertSee('Exited (1)')
-        ->assertSee('3 of 3 running')
-        ->assertSee('1 of 2 running')
-        ->assertSee('0.42% · 312.5MiB')
-        ->assertSee('127.0.0.1:3000→3000/tcp')
-        ->assertSee('Newer image')
-        ->assertSee('→ v4.21.0')
-        ->assertSee('v4.21.0, v4.20.5')
-        ->assertSee('Current')
-        ->assertSee('Local image')
-        ->assertSee('Not asked yet')
-        ->assertSee('restarted 2 times by Docker')
-        ->assertSee('7</b>', false)
-        ->assertSee('containers on 1 server')
+        ->assertSeeInOrder(['<h3>calendar</h3>', '>app</b>', '>db</b>', '>redis</b>', '<h3>helpdesk</h3>', '>rails</b>', '>sidekiq</b>', '<h3>Single containers</h3>', '>imgproxy</b>', '>tracker</b>'], false)
+        ->assertSee('v4.20.3 → v4.21.0')
+        ->assertSee('8-alpine · update available')
+        ->assertSee('Crashed')
+        ->assertSee('Stopped')
+        // Nothing that looks as if somebody had to do something: the next major version of a database, how an image came
+        // to the server, digests, use of the machine, paths.
+        ->assertDontSee('by hand')->assertDontSee('Local')->assertDontSee('Pinned')->assertDontSee('Not asked')->assertDontSee('sha256')
+        ->assertDontSee('0.42%')->assertDontSee('/srv/helpdesk')->assertDontSee('27.3.1')
         // Nothing that would remove a container, an image or a volume is offered.
-        ->assertDontSee('Remove')
-        ->assertDontSee('Delete')
-        ->assertDontSee('Prune');
+        ->assertDontSee('Remove')->assertDontSee('Delete')->assertDontSee('Prune')
+        ->getContent();
+
+    expect(substr_count($html, '<article class="card">'))->toBe(3);
 });
 
 test('a server without docker says so on its own page and is left out of the list of all servers', function (): void {
@@ -90,27 +79,26 @@ test('a server without docker says so on its own page and is left out of the lis
     $this->get(Urls::index())
         ->assertOk()
         ->assertDontSee('Docker is not installed on this server')
-        ->assertSee('No server with Docker')
-        ->assertSee('1 server has no Docker and is hidden');
+        ->assertDontSee('apps-one')
+        ->assertSee('None of your servers has Docker.');
 });
 
 test('docker that could not be asked is shown with the reason, not as an error page', function (): void {
     DockerServer::query()->create(['server_id' => $this->server->id, 'status' => DockerServer::FAILED, 'error' => 'Docker is installed, but it answers neither the SSH user nor sudo without a password.', 'checked_at' => now()]);
 
-    $this->get(Urls::index())->assertOk()->assertSee('could not be asked')->assertSee('neither the SSH user nor sudo')->assertSee('Could not be checked (1)');
-    $this->get(Urls::index(['show' => 'failed']))->assertOk()->assertSee('apps-one');
+    $this->get(Urls::index())->assertOk()->assertSee('could not be asked')->assertSee('neither the SSH user nor sudo')->assertSee('apps-one');
 });
 
 test('docker without any container is an empty list, not a missing server', function (): void {
     dkoRecord($this->server, [], ['containers' => [], 'images' => [], 'stats' => [], 'ps' => []]);
 
-    $this->get(Urls::index())->assertOk()->assertSee('apps-one')->assertSee('Docker runs, and has no containers');
+    $this->get(Urls::index())->assertOk()->assertSee('apps-one')->assertSee('No containers.');
 });
 
 test('a server nobody looked at yet is checked when the overview is opened', function (): void {
     $this->get(Urls::index())
         ->assertOk()
-        ->assertSee('1 new server is being checked for the first time')
+        ->assertSee('Looking for Docker on your servers…')
         ->assertSee('http-equiv="refresh"', false);
 
     Queue::assertPushed(InspectServerJob::class, fn (InspectServerJob $job): bool => $job->serverId === $this->server->id);
@@ -121,27 +109,48 @@ test('a server nobody looked at yet is checked when the overview is opened', fun
     Queue::assertPushed(InspectServerJob::class, 1);
 });
 
-test('the filters show the projects with newer images and the ones that need a look', function (): void {
-    dkoRecord($this->server, ['updates' => ['postgres:18' => dkoUpdate(DockerServer::OUTDATED)], 'updates_checked_at' => now()]);
+test('what ran to its end at once is no service and is not shown, what somebody stopped stays', function (): void {
+    $base = fn (array $with): array => dkoContainer('helpdesk-base-1', 'example/helpdesk:v6.2.0-arm', ['project' => 'helpdesk', 'service' => 'base', 'state' => 'exited', 'exit_code' => 0, 'restart_policy' => 'no', 'started_at' => '2026-12-14T07:07:51Z', 'finished_at' => '2026-12-14T07:07:52Z', ...$with]);
+    $record = dkoRecord($this->server, [], ['containers' => [...dkoServerParts()['containers'], $base([])]]);
+    $show = fn () => $this->get(Urls::index())->assertOk();
 
-    $this->get(Urls::index(['show' => 'outdated']))->assertOk()->assertSee('calendar-db-1')->assertDontSee('helpdesk-rails-1')->assertDontSee('imgproxy');
-    $this->get(Urls::index(['show' => 'problems']))->assertOk()->assertSee('helpdesk-sidekiq-1')->assertDontSee('calendar-db-1');
-    $this->get(Urls::index(['show' => 'failed']))->assertOk()->assertSee('Nothing matches this filter');
-    $this->get(Urls::index())->assertSee('Updates (1)')->assertSee('Need a look (1)');
+    $show()->assertDontSee('>base</b>', false)->assertSee('>rails</b>', false);
+
+    // It ran for hours before it ended: somebody stopped it, and has to find it to start it again.
+    $record->update((new ServerInspector)->parse(dkoListing(['containers' => [...dkoServerParts()['containers'], $base(['finished_at' => '2026-12-14T12:07:52Z'])]])));
+    $show()->assertSee('>base</b>', false);
+
+    // Stopped here right after it was started.
+    $record->update((new ServerInspector)->parse(dkoListing(['containers' => [...dkoServerParts()['containers'], $base([])]])));
+    DockerAction::query()->create(['server_id' => $this->server->id, 'scope' => 'container', 'target' => 'helpdesk-base-1', 'action' => 'stop', 'status' => DockerAction::DONE, 'started_at' => now(), 'finished_at' => now()]);
+    $show()->assertSee('>base</b>', false);
 });
 
-test('the overview is one list across servers that puts servers with newer images first, and can show one server', function (): void {
+test('a failure is told as long as it matters', function (): void {
+    dkoRecord($this->server);
+    $failed = fn (string $target): DockerAction => DockerAction::query()->create(['server_id' => $this->server->id, 'scope' => 'container', 'target' => $target, 'action' => 'restart', 'status' => DockerAction::FAILED, 'log' => "the log of {$target}", 'started_at' => now()->subHours(2), 'finished_at' => now()->subHours(2)]);
+
+    // It runs by now, so nobody has to do anything about it.
+    $failed('calendar-app-1');
+    $this->get(Urls::index())->assertOk()->assertDontSee('Restart failed')->assertDontSee('the log of calendar-app-1');
+
+    // This one still does not run.
+    $failed('helpdesk-sidekiq-1');
+    $this->get(Urls::index())->assertOk()->assertSee('Restart failed')->assertSee('the log of helpdesk-sidekiq-1');
+});
+
+test('the overview is one list across servers by name, and can show one server', function (): void {
     dkoRecord($this->server);
     $other = Server::factory()->create(['user_id' => $this->user->id, 'project_id' => $this->server->project_id, 'name' => 'zebra-two']);
     dkoRecord($other, ['updates' => ['postgres:18' => dkoUpdate(DockerServer::OUTDATED)], 'updates_checked_at' => now()]);
 
-    $this->get(Urls::index())->assertOk()->assertSee('containers on 2 servers')->assertSeeInOrder(['zebra-two', 'apps-one'])->assertSee('Only this server');
+    $this->get(Urls::index())->assertOk()->assertSeeInOrder(['apps-one', 'zebra-two']);
 
     $this->get(Urls::index(['server' => $other->id]))->assertOk()
-        ->assertSee('Docker on zebra-two')->assertDontSee('apps-one')->assertSee('All servers')->assertSee('containers on 1 server')
+        ->assertSee('Docker on zebra-two')->assertDontSee('apps-one')->assertSee('All servers')
         // Every address the page leads to stays with that server.
-        ->assertSee(e(Urls::check($other->id, ['server' => $other->id])), false)
-        ->assertSee(e(Urls::index(['show' => 'outdated', 'server' => $other->id])), false);
+        ->assertSee(e(Urls::checkAll(['server' => $other->id])), false)
+        ->assertSee(e(Urls::project($other->id, 'calendar', 'update', ['server' => $other->id])), false);
 });
 
 test('servers of projects the user is not a member of are not shown and cannot be checked or changed', function (): void {
@@ -180,7 +189,7 @@ test('checking all servers queues one check per server that also asks the regist
     // What was known stays on the page while the check runs.
     $this->get(Urls::index())->assertOk()->assertSee('Checking…')->assertSee('calendar-app-1')->assertSee('http-equiv="refresh"', false);
 
-    $this->post(Urls::check($this->server->id, ['show' => 'outdated']))->assertRedirect(Urls::index(['show' => 'outdated']));
+    $this->post(Urls::check($this->server->id, ['server' => $this->server->id]))->assertRedirect(Urls::index(['server' => $this->server->id]));
     Queue::assertPushed(InspectServerJob::class, 2);
 });
 
@@ -334,8 +343,13 @@ test('the summary counts containers, projects with newer images and containers t
         'ghcr.io/example/tracker:2.7.1' => dkoUpdate(DockerServer::OUTDATED),
     ], 'updates_checked_at' => now()]);
 
-    // Two images of the same project are one project; a container outside compose counts for itself.
-    $this->getJson(Urls::summary())->assertOk()->assertExactJson(['servers' => 1, 'containers' => 7, 'outdated' => 2, 'problems' => 1]);
+    // Two images of the same project are one project. A container outside compose cannot be updated from here, so the
+    // number does not ask for it.
+    $this->getJson(Urls::summary())->assertOk()->assertExactJson(['servers' => 1, 'containers' => 7, 'outdated' => 1, 'problems' => 1]);
+
+    // Nor for a project that was left out of "Update all".
+    DockerServer::query()->update(['manual_projects' => json_encode(['calendar'])]);
+    $this->getJson(Urls::summary())->assertOk()->assertJson(['outdated' => 0]);
 });
 
 test('inside vito the overview keeps every address in the embedded mode', function (): void {
@@ -343,8 +357,7 @@ test('inside vito the overview keeps every address in the embedded mode', functi
 
     $this->get(Urls::index(['embed' => 1]))->assertOk()
         ->assertDontSee('Back to servers')
-        ->assertSee(e(Urls::check($this->server->id, ['embed' => 1])), false)
-        ->assertSee(e(Urls::index(['show' => 'outdated', 'embed' => 1])), false)
+        ->assertSee(e(Urls::checkAll(['embed' => 1])), false)
         ->assertSee(e(Urls::logs($this->server->id, 'calendar-app-1', ['embed' => 1])), false)
         ->assertSee(e(Urls::container($this->server->id, 'calendar-app-1', 'restart', ['embed' => 1])), false);
 
@@ -373,12 +386,4 @@ test('names on the page are text, also inside the questions before an action', f
 
     expect($html)->not->toContain('<script>alert(1)')->not->toContain('onsubmit=')
         ->toContain('data-confirm="Restart calendar-app-1 on o&#039;brien&quot;&lt;script&gt;');
-});
-
-test('a container that ran to its end by itself is shown as finished, not as stopped', function (): void {
-    // "tracker" of the listing ended with 0 and is not set to restart; nobody stopped it and nothing is wrong.
-    dkoRecord($this->server);
-
-    $this->get(Urls::index())->assertOk()->assertSee('Finished')->assertSee('a one-off of the project')
-        ->assertDontSee('>Stopped</span>', false);
 });

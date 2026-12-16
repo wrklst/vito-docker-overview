@@ -76,7 +76,7 @@ class UpdateChecker
 
         if ($known && $new !== [] && config('docker-overview.notify_on_new_updates', true)) {
             rescue(fn () => Notifier::send($server, new GenericNotification(
-                "Newer Docker images on {$server->name}: ".implode(', ', $new).'. '.Urls::index(['show' => 'outdated']),
+                "Newer Docker images on {$server->name}: ".implode(', ', $new).'. '.Urls::index(),
             )), report: false);
         }
 

@@ -168,7 +168,7 @@ test('newer version tags of the same kind are shown as information, from docker 
     // Docker Hub is asked for the tags of the kind in use.
     Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'library/redis/tags') && str_contains($request->url(), 'name=alpine'));
 
-    $this->get(Urls::index())->assertOk()->assertSee('→ v4.21.0')->assertSee('19 by hand')->assertSee('9-alpine by hand');
+    $this->get(Urls::index())->assertOk()->assertSee('→ v4.21.0')->assertDontSee('→ 19')->assertDontSee('9-alpine');
 });
 
 test('an image docker recorded no registry for is a local image and nobody is asked about it', function (): void {
@@ -183,7 +183,7 @@ test('an image docker recorded no registry for is a local image and nobody is as
 
     Http::assertNotSent(fn (Request $request): bool => str_contains($request->url(), 'imgproxy'));
 
-    $this->get(Urls::index())->assertOk()->assertSee('Local image')->assertSee('imgproxy, built here')->assertSee('Built or loaded on the server');
+    $this->get(Urls::index())->assertOk()->assertSee('imgproxy');
 });
 
 test('an image named by digest is pinned, and one no registry knows is local even though docker recorded a digest for it', function (): void {
@@ -266,7 +266,7 @@ test('registries that fail or limit requests leave the state unknown with the re
         ->and(Http::recorded(fn (Request $request): bool => str_contains($request->url(), 'registry-1.docker.io'))->count())->toBe(1)
         ->and($unanswered)->toBe(1);
 
-    $this->get(Urls::index())->assertOk()->assertSee('Unknown')->assertSee('limits requests');
+    $this->get(Urls::index())->assertOk()->assertSee('calendar-app-1')->assertDontSee('limits requests');
 
     // The registry is left alone in the next check as well, until the time it named.
     app(UpdateChecker::class)->check($this->server, $record);
