@@ -379,6 +379,12 @@ Made and used by [WrkLst](https://github.com/wrklst) for their own servers, all 
 | [WordPress Overview](https://github.com/wrklst/vito-wordpress-overview) | All WordPress sites with waiting core, plugin and theme updates, and the updates installed from one place. |
 | **Docker Overview** (this one) | The Docker containers of all servers by compose project: what runs, what can be updated, restart and update with a safe routine. |
 | [SSH Access](https://github.com/wrklst/vito-ssh-access) | Who may log in where: keys of people given access to Linux users of servers, and taken away again, one by one. |
+
+### Moving to Vito?
+
+Moving servers from SpinupWP or Laravel Forge? Use the [Vito Migrator](https://github.com/wrklst/migrate-server-to-vito)
+together with your AI assistant (we recommend [Herd Studio](https://herd.laravel.com)) to migrate your servers and sites
+cleanly: it records what every site is set up with, says what a move would lose, and walks through the move step by step.
 <!-- wrklst-plugins:end -->
 
 ## License
