@@ -15,11 +15,11 @@ manages, and where one wants to see them without logging in to each server.
 - Says what can be updated where it can be updated: "v4.20.3 → v4.21.0" on the service and **Update** on the card.
   Where nothing has to be done, nothing is shown. What else is known (digests, ports, use of CPU and memory, newer major
   versions of a database) is in the [API](#api).
-- Leaves out what is no service: a container that ended by itself right after it started, such as a migration or an
-  entry of the compose file that only holds what others share.
-- Adds an entry **Docker** to Vito's main navigation, with the number of projects that can be updated,
-  and an entry **Docker** to the menu of every server, after "Services". The first opens all servers, the second
-  that server, both inside Vito's layout.
+- Leaves out what is no service: a container that ended without an error right after it started, such as a migration
+  or an entry of the compose file that only holds what others share.
+- Adds an entry **Docker** to Vito's main navigation, with the number of projects that can be updated (without those
+  left out of "Update all"), and an entry **Docker** to the menu of every server, after "Services". The first opens
+  all servers, the second that server, both inside Vito's layout.
 - Lists every server every hour, and on demand with "Check for updates".
 - Shows the status inside Vito: the **Features** page of a server has a line on its containers, and the action
   **Status** lists its projects.
@@ -39,9 +39,9 @@ digest an image was pulled with; the plugin compares it with the digest the regi
 the registry itself, with one HEAD request and without signing in, which works for every public image. Where the
 registry refuses Vito (a private image) or Vito may not ask it (a registry on the server's own network), the server
 asks with the sign-in it has (`docker buildx imagetools inspect --raw`). Nothing is pulled. For images of several
-architectures the digest of the index is compared, which is the one Docker records. The state is "Newer image",
-"Current" or "Unknown" with the reason; the page only tells the first. **Update** pulls the project and brings it up
-again.
+architectures the digest of the index is compared, which is the one Docker records. The [API](#api) gives the state
+as `outdated`, `current` or `unknown` with the reason; the page only tells the first, and only for projects it can
+update. **Update** pulls the project and brings it up again.
 
 **A newer version.** Where a tag is a version (`v4.20.3`, `2.7.1`, `18`, `8-alpine`, `v6.2.0-arm`), the tags of the
 registry are searched for newer ones of the same kind: the same prefix, the same suffix and as many numbers. They
@@ -54,17 +54,17 @@ old version goes back into the file together with the images and the data.
 - A version that is not written in the files the project is started from (it comes from an `extends` in another file,
   for example) stays as it is, and the log of the update says so. The other services are updated all the same.
 - An image that is pinned by its digest stays.
-- With `move_versions` set to `false` in `config.php` compose files are never changed, and only newer images of the
-  versions as they are written are pulled.
+- With `docker-overview.move_versions` set to `false` in Vito's configuration, compose files are never changed, and
+  only newer images of the versions as they are written are pulled.
 
 - For `18`, newer versions are `19` and above; `18.1` is not listed, because `18` moves there by itself and the
   comparison of digests finds that.
 - Tags such as `latest`, `stable` or `main` are no versions; for them only the digest is compared.
-- An image that was built on the server, or loaded from a file, is a **local image**: no registry knows it. Its
-  labels and the date it was built are shown instead. Whether Docker recorded a digest for an image does not tell:
-  with the containerd image store an image built on the server has one, too. So an image counts as local when
-  Docker recorded none, or when the registry and the server's own question both say nobody has it. A private image
-  on a server that is not signed in to its registry looks the same and is shown as local as well.
+- An image that was built on the server, or loaded from a file, is a **local image**: no registry knows it. The page
+  does not mark it; the [API](#api) does, with its labels and the date it was built. Whether Docker recorded a digest
+  for an image does not tell: with the containerd image store an image built on the server has one, too. So an image
+  counts as local when Docker recorded none, or when the registry and the server's own question both say nobody has
+  it. A private image on a server that is not signed in to its registry looks the same and counts as local as well.
 - A container that names its image by digest is **pinned**.
 
 What the registries said is stored with its time. The hourly listing asks them again when their answer is older
@@ -84,15 +84,17 @@ an hour, also by later checks, and what was known about its images before stays,
   that lists the new versions. Projects of one server run one after the other. A project that does not come up again
   goes back to what it was and is shown as failed; the others go on. "Leave out of Update all" in the menu of a
   project (⋯) takes it out.
-- **Apply compose file**, in the same menu while nothing newer is waiting, runs the same routine: for a compose file
-  that was changed on the server.
+- **Apply compose file**, in the same menu while nothing newer is waiting, is for a compose file that was changed on
+  the server: the images are pulled, then `docker compose up -d` applies the change. A version raised by hand does not
+  count as a newer image here and sets off neither the backup nor the way back. Where the pull brings a newer image
+  for the same tag, the whole routine below runs. In a project with a file `.vito/update` only that file is run.
 - **Logs** (for those who may manage the server) shows the last lines a container wrote (200 by default, 2000 at most), read from the server at that
   moment, with a refresh. Nothing of it is stored in Vito.
 
 Restart, stop and both project actions ask before they run. Actions of one server run one after the other, in the
-order they were asked for; one that waits says so. Different servers do not wait for each other. Actions run in
-Vito's queue; the page refreshes until
-they are done and shows the end of what the server said. They are written to the server's logs in Vito. After an
+order they were asked for; one that waits says so. Different servers do not wait for each other, as long as Vito's
+queue has a free worker. The page refreshes until the actions are done and shows the end of what the server said where
+one failed; the [API](#api) gives it for every action. Actions are written to the server's logs in Vito. After an
 action the server is listed again; a container that ran before and does not run afterwards makes it a failed action.
 
 The plugin never removes a container, a volume or a network, and runs no `down`, no `prune` and no
@@ -103,31 +105,38 @@ verified, the images the project ran on before, and the backups of updates befor
 
 "Update" follows the routine one writes by hand for an application that holds data:
 
-1. **Pull.** The new images are fetched while everything keeps running. If the pull fails, or no container would
-   get another image, nothing is stopped and nothing changes.
+1. **Pull.** The new images are fetched while everything keeps running. If the pull fails, nothing is stopped and
+   nothing changes. If there is nothing newer for the images the containers were started with, the steps below are
+   left out: at most `docker compose up -d` starts what does not run and replaces containers whose entry in the
+   compose files was changed.
 2. **Stop.** The containers that serve the application are stopped. Its data stores (PostgreSQL, MySQL, MariaDB,
    Redis, MongoDB and their kin, told by the name of the image) keep running.
-3. **Backup.** Every PostgreSQL database of the project is dumped with `pg_dump -Fc`, MySQL and MariaDB with all
-   databases in one dump, and each dump is checked. Directories below the project directory that containers mount
-   (an SQLite file, uploads, settings; up to 5 GB each) are copied, as are the compose files. All of it goes to
-   `.vito/backups/<time>` in the project directory, readable by root only. If a backup fails, the update ends
-   there and the application is started again as it was.
+3. **Backup.** The databases in the project's PostgreSQL containers are dumped with `pg_dump -Fc`, all but the one
+   named `postgres`, MySQL and MariaDB with all databases in one dump, and each dump is checked, one of PostgreSQL
+   only at its beginning: if it breaks off later, the update goes on. Redis and MongoDB are not dumped. Directories
+   below the project directory that containers mount (with an SQLite file, uploads or settings in them; up to 5 GB
+   each) are copied, as are the compose files; a file that is mounted by itself is not. All of it goes to
+   `.vito/backups/<time>` in the project directory, readable by root only. If a backup fails, the update ends there
+   and the application is started again as it was.
 4. **Migrate.** If the project has a file `.vito/migrate`, it is run now: what the application needs between two
    versions and does not do by itself when it starts.
 5. **Up.** `docker compose up -d` brings the project up on the new images.
 6. **Verify.** Every container that ran before has to run again, none may be restarting, and every health check has
    to report healthy, within ten minutes (`update_wait_seconds`). Then `.vito/check` is run, if the project has
    one, and has to end with 0: a place for "the login page answers with 200" or "the API reports the version".
-7. **Roll back**, if step 4, 5 or 6 failed: the previous images get their names back, the databases are dropped
-   and restored from the dumps, the copied directories and compose files are put back, and the project is brought
-   up as it was. The action is shown as failed, with what the containers logged.
+7. **Roll back**, if step 4, 5 or 6 failed: the previous images get their names back, the databases are restored from
+   the dumps (those of PostgreSQL are dropped first; in MySQL and MariaDB a table the update added stays), the copied
+   directories and compose files are put back, and the project is brought up as it was. Databases of PostgreSQL 12 and
+   older are not restored (their dumps have to be read in by hand), and a version that was raised in the compose file
+   by hand stays raised. The action is shown as failed, with what the containers logged.
 8. **Clean up**, after a verified update: the images the project ran on before are removed, and of the backups in
    `.vito/backups` the newest five stay.
 
 **A routine of your own.** A project with a file `.vito/update` is updated by that file instead, and the plugin
 only verifies afterwards that everything that ran before runs again. That is for applications whose update is more
-than new images: a version that is pinned in the compose file and has to be moved, a patch that has to be merged
-onto a new release, an image that is built on the server.
+than new images and versions: a version the plugin cannot move, a patch that has to be merged onto a new release, an
+image that is built on the server. A project of local images only cannot be updated from Vito, though, not even with
+such a file.
 
 The three files get `VITO_PROJECT`, `VITO_PROJECT_DIR` and `VITO_BACKUP_DIR` in their environment and are run as
 root. So they are only run when they and the directory `.vito` belong to root and nobody else can write them;
@@ -139,7 +148,14 @@ sudo install -o root -g root -m 755 my-check.sh /path/to/project/.vito/check
 ```
 
 What the routine cannot know: data an application keeps in a named volume as plain files is not copied (dump it
-in `.vito/migrate` if it matters), and a major upgrade of a database engine needs a dump and a restore by hand.
+in `.vito/migrate` if it matters), and a major upgrade of a database engine needs a dump and a restore by hand. Where
+an update moved a database to a newer version, the older one may refuse its files after a roll back (Redis 8.0 those
+of 8.12, MySQL 8.0 those of 8.4). The database is down then; in the newer version it starts again.
+
+**Not for a project whose database keeps its files in a directory below the project directory**, such as `./pgdata`:
+a roll back writes the copy of that directory, taken while the database ran, over the running database, which then
+may not start again. All that is left is what step 3 saved. Take such a project out with "Leave out of Update all"
+and update it on the server.
 
 ## Requirements
 
@@ -216,9 +232,9 @@ docker compose -p <project> --project-directory <dir> -f <file> … ps -a
 docker logs --timestamps --tail <lines> <container>
 ```
 
-Only the names of containers and projects that the last listing of that server returned are ever put into a
-command, and only if they are names Docker itself allows (letters, digits, `_`, `.`, `-`). Paths come from the
-labels compose wrote and are quoted.
+Only names the last listing of that server returned (of containers, projects, services and images) and version tags
+the registry named are ever put into a command, and only if they are names Docker itself allows (letters, digits, `_`,
+`.`, `-`; for images also `/` and `:`). Paths come from the labels compose wrote and are quoted.
 
 ## What Vito asks registries
 
@@ -241,7 +257,7 @@ Below `/api/projects/{project}/servers/{server}/docker`, with an API key of Vito
 | `GET` | `/` | Docker on the server, its containers by compose project and the state of their images, as last checked |
 | `POST` | `/check` | List the containers again and ask the registries. Answers at once with `202` |
 | `POST` | `/containers/{name}/{restart\|stop\|start}` | Start the action. Answers `202` with the action |
-| `POST` | `/projects/{name}/{restart\|update}` | Restart the project, or pull and bring it up. Answers `202` |
+| `POST` | `/projects/{name}/{restart\|update}` | Restart the project, or update it as **Update** on the page does, newer versions included. Answers `202` |
 | `GET` | `/actions/{id}` | The action with its status (`running`, `done`, `failed`) and its output |
 | `GET` | `/containers/{name}/logs?lines=200` | The last lines of the container's log |
 
@@ -276,8 +292,8 @@ script puts one entry after "Sites" in the main navigation and one after "Servic
 shows the overview in a frame in place of the page's content.
 
 This depends on Vito's markup, which is not a public interface. If a Vito update changes it, the entries are missing
-until the plugin follows; Vito itself is not affected, and the overview stays reachable at `/docker-overview` and
-from the Features of every server. Set `vito_navigation` to `false` to leave Vito's pages untouched.
+until the plugin follows; Vito itself is not affected, and the overview stays reachable at `/docker-overview`. Set
+`vito_navigation` to `false` to leave Vito's pages untouched.
 
 ## Who can see what
 
@@ -294,17 +310,19 @@ What the plugin does on your behalf, and where its limits are.
   start, update and the log of a container take what Vito asks for managing the server (owner or admin). The
   API uses Vito's own tokens: `read` for the listing and the checks, `write` for actions, and the log additionally
   needs a user who may manage the server. Forms carry Vito's CSRF token.
-- **What goes into a command.** Only names of containers and projects that the last listing of that server
-  returned, and only if they consist of letters, digits, `_`, `.` and `-`. Paths come from the labels compose wrote,
+- **What goes into a command.** Only names the last listing of that server returned (of containers, projects,
+  services and images) and, where an update moves a version, the tag the registry named; and only if they consist of
+  letters, digits, `_`, `.` and `-`, names of images also of `/` and `:`. Paths come from the labels compose wrote,
   must not hold quotes, `$`, backticks, backslashes or control characters, and are quoted. Image names are checked
   the same way before a registry or the server is asked about them.
 - **What runs as root.** Docker itself, where the SSH user has to use sudo, and the routine of an update: dumps,
-  copies, and the files `.vito/update`, `.vito/migrate` and `.vito/check` of a project. Those files are refused
-  unless they and `.vito` belong to root and nobody else can write them. Backups are only written into, and old
-  ones only removed from, a `.vito/backups` that is a real directory of root; a link in its place ends the update
-  before anything changes. A mounted directory that has become a link is not written to when data is restored.
+  copies, writing a new version into the compose files or the `.env`, and the files `.vito/update`, `.vito/migrate`
+  and `.vito/check` of a project. The last three are refused unless they and `.vito` belong to root and nobody else
+  can write them. Backups are only written into, and old ones only removed from, a `.vito/backups` that is a real
+  directory of root; a link in its place ends the update, and the application is started again as it was. A mounted
+  directory that has become a link is not written to when data is restored.
 - **What that does not change.** Whoever can write the compose file of a project can have any container started
-  the next time someone restarts or updates it, and a container can be given the whole machine. That is how
+  the next time someone updates it or applies the file, and a container can be given the whole machine. That is how
   Docker works and no plugin can take it away: let the compose files of a project belong to people you would
   give root on that server, or to root.
 - **Secrets.** `docker inspect` answers with the environment of the containers. It is dropped when the answer is
@@ -317,8 +335,8 @@ What the plugin does on your behalf, and where its limits are.
   pointing Vito at a service on its own network. (The check and the request are two lookups; a name that changes
   its address between them is not caught.)
 - **The script in Vito's pages.** The navigation entry is a static file from this repository, added to Vito's HTML.
-  It reads two numbers from the plugin and writes no data into the page as HTML. Set `vito_navigation` to `false`
-  to leave Vito's pages untouched.
+  It reads four numbers from the plugin, shows one of them and writes no data into the page as HTML. Set
+  `vito_navigation` to `false` to leave Vito's pages untouched.
 
 ## Limitations
 
@@ -373,16 +391,16 @@ Made and used by [WrkLst](https://github.com/wrklst) for their own servers, all 
 
 | Plugin | What it does |
 | --- | --- |
-| [Dashboard](https://github.com/wrklst/vito-dashboard) | Everything that needs attention on one page: updates, restarts, sites and containers that are down, failed backups, new versions of Vito and its plugins. |
+| [Dashboard](https://github.com/wrklst/vito-dashboard) | Everything that needs attention on one page: updates, restarts, new versions of Vito and its plugins; with the plugins below also sites and containers that are down, and failed backups. |
 | [Site Monitor](https://github.com/wrklst/vito-site-monitor) | Checks every site every few minutes, says when one is down and when it is back, and warns before certificates expire. |
-| [Backup Policies](https://github.com/wrklst/vito-backup-policies) | Nightly backups of whole sites, files and databases in one archive, kept as long as you set, with download and restore. |
+| [Backup Policies](https://github.com/wrklst/vito-backup-policies) | Nightly site backups: files and MySQL or MariaDB databases in one archive, kept as long as you set, with restore. |
 | [WordPress Overview](https://github.com/wrklst/vito-wordpress-overview) | All WordPress sites with waiting core, plugin and theme updates, and the updates installed from one place. |
 | **Docker Overview** (this one) | The Docker containers of all servers by compose project: what runs, what can be updated, restart and update with a safe routine. |
 | [SSH Access](https://github.com/wrklst/vito-ssh-access) | Who may log in where: keys of people given access to Linux users of servers, and taken away again, one by one. |
 
 ### Moving to Vito?
 
-Moving servers from SpinupWP or Laravel Forge? Use the [Vito Migrator](https://github.com/wrklst/migrate-server-to-vito)
+Moving Hetzner Cloud servers from SpinupWP or Laravel Forge? Use the [Vito Migrator](https://github.com/wrklst/migrate-server-to-vito)
 together with your AI assistant (we recommend [Herd Studio](https://herd.laravel.com)) to migrate your servers and sites
 cleanly: it records what every site is set up with, says what a move would lose, and walks through the move step by step.
 <!-- wrklst-plugins:end -->
