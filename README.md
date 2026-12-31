@@ -286,14 +286,16 @@ asks the registries whatever the age of their answer.
 
 ## The entries in Vito's navigation
 
-Vito's interface is a compiled application and offers plugins no place in its navigation. The plugin therefore adds
-a small script ([`resources/assets/navigation.js`](resources/assets/navigation.js)) to the pages Vito sends. The
-script puts one entry after "Sites" in the main navigation and one after "Services" in the menu of a server, and
-shows the overview in a frame in place of the page's content.
+From Vito 4.4 on, the entries are Vito's own: the plugin registers one after "Sites" in the main navigation and one
+after "Services" in the menu of a server, leading to `/docker-overview` and `/docker-overview?server=<id>`. A small
+script ([`resources/assets/navigation.js`](resources/assets/navigation.js)), added to the pages Vito sends, gives them
+the plugin's icon and the number and shows the overview in a frame in place of the page's content. If the script does
+not run, the entries still open the overview on its own page.
 
-This depends on Vito's markup, which is not a public interface. If a Vito update changes it, the entries are missing
-until the plugin follows; Vito itself is not affected, and the overview stays reachable at `/docker-overview`. Set
-`vito_navigation` to `false` to leave Vito's pages untouched.
+Up to Vito 4.3 there is no place for plugins in the navigation, and the script adds the entries itself. That depends
+on Vito's markup, which is not a public interface: if a Vito update changes it, the entries are missing until the
+plugin follows; Vito itself is not affected, and the overview stays reachable at `/docker-overview`. Set
+`vito_navigation` to `false` for neither.
 
 ## Who can see what
 
@@ -358,7 +360,7 @@ installs the plugin into it and runs what the GitHub workflow runs: code style, 
 check with cached routes and configuration, as Vito runs in production.
 
 ```sh
-bin/ci                  # against Vito 4.3.0
+bin/ci                  # against Vito 4.4.0
 VITO_REF=4.x bin/ci     # against the moving release branch
 ```
 

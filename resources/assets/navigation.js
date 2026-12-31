@@ -6,10 +6,14 @@
  * where they are. The overview itself runs in a frame of its own page, so neither side's styles or scripts can
  * disturb the other.
  *
- * Vito renders its pages with React and offers plugins no place in its navigation. Everything here is therefore
- * put in place after each render and borrows the markup of Vito's own entries to look native. If Vito's markup
- * changes and the navigation is not found, nothing happens: the overview stays reachable at its own address and
- * from the Features of every server. */
+ * From Vito 4.4 on, Vito shows both entries itself (data-native): they lead to the overview's own page, and this
+ * script only adds the number and opens the overview inside the layout instead. If the script fails, the entries
+ * still work.
+ *
+ * Up to Vito 4.3 there is no place for plugins in the navigation. The entries are then put in place after each
+ * render and borrow the markup of Vito's own entries to look native. If Vito's markup changes and the navigation is
+ * not found, nothing happens: the overview stays reachable at its own address and from the Features of every
+ * server. */
 (() => {
   'use strict';
 
@@ -19,6 +23,8 @@
 
   const OVERVIEW = me.dataset.overview;
   const SUMMARY = me.dataset.summary;
+  const PAGE = me.dataset.page;
+  const NATIVE = me.hasAttribute('data-native');
   const PARAM = 'docker-overview';
   // The overview of the WordPress plugin opens the same way. Only one of the two can be shown.
   const SIBLINGS = ['wordpress-overview'];
@@ -62,7 +68,21 @@ html.${OPEN} main[data-slot="sidebar-inset"] > :not(header):not(#${HOST}) { disp
     return new URL(link.href, location.href).pathname.replace(/\/+$/, '');
   }
 
-  /** The entry of Vito's navigation whose address is the wanted one; ours goes right after it. */
+  /**
+   * The entry Vito shows for the plugin (from 4.4 on): the overview's own page, for one server with "?server=".
+   * value: "all" for the main navigation, the ID of a server for its menu.
+   */
+  function nativeEntry(value) {
+    for (const link of document.querySelectorAll('ul[data-slot="sidebar-menu"] a[href]')) {
+      const url = new URL(link.href, location.href);
+      if (url.pathname.replace(/\/+$/, '') === PAGE && (url.searchParams.get('server') || ALL) === value) {
+        return link.closest('li');
+      }
+    }
+    return null;
+  }
+
+  /** The entry of Vito's navigation whose address is the wanted one; ours goes right after it (up to 4.3). */
   function entry(wanted) {
     for (const link of document.querySelectorAll('ul[data-slot="sidebar-menu"] a[data-slot="sidebar-menu-button"]')) {
       if (path(link) === wanted && !link.closest(`[${ITEM}]`) && !link.closest('[data-wordpress-overview-item]')) {
@@ -79,42 +99,75 @@ html.${OPEN} main[data-slot="sidebar-inset"] > :not(header):not(#${HOST}) { disp
     return url.pathname + url.search + url.hash;
   }
 
+  function onClick(event) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open(event.currentTarget.dataset.opens);
+  }
+
+  /** Vito's own entry, with the number and the click that opens the overview in place (from 4.4 on). */
+  function nativeItem(kind, value) {
+    const item = nativeEntry(value);
+    const link = item && item.querySelector('a');
+    if (!link) return null;
+    if (item.getAttribute(ITEM) !== kind) item.setAttribute(ITEM, kind);
+    // Vito offers plugins only Lucide icons; the entry gets the plugin's own in place of the stand-in.
+    if (!link.querySelector('svg[data-docker-overview-icon]')) {
+      const stand = link.querySelector('svg');
+      const icon = ICON.replace('<svg ', '<svg data-docker-overview-icon ');
+      if (stand) stand.outerHTML = icon;
+      else link.insertAdjacentHTML('afterbegin', icon);
+    }
+    if (kind === 'main' && !link.querySelector('[data-count]')) link.insertAdjacentHTML('beforeend', '<span data-count></span>');
+    // React may put a new element in its place; that one gets the click, too.
+    if (!link.__dockerOverview) {
+      link.__dockerOverview = true;
+      link.addEventListener('click', onClick);
+    }
+    return item;
+  }
+
+  /** Up to Vito 4.3: a copy of one of Vito's entries, made into ours and put right after it. */
+  function createItem(kind, after) {
+    const item = after.cloneNode(true);
+    item.setAttribute(ITEM, kind);
+    item.hidden = false;
+    const link = item.querySelector('a');
+    if (!link) return null;
+    link.removeAttribute('data-state');
+    link.title = kind === 'main' ? 'Docker' : 'Docker containers of this server';
+    link.setAttribute('aria-label', kind === 'main' ? 'Docker overview' : 'Docker containers of this server');
+    // In the main navigation only the icon takes up room, as in Vito's own entries; the menu of a server has labels.
+    link.innerHTML = kind === 'main' ? `${ICON}<span data-label>Docker</span><span data-count></span>` : `${ICON}<span>Docker</span>`;
+    link.addEventListener('click', onClick);
+    after.after(item);
+    return item;
+  }
+
   /**
-   * Put an entry after one of Vito's and keep it up to date.
+   * Find or make an entry and keep it up to date.
    * kind: "main" for the navigation of Vito, "server" for the menu of a server. value: what the entry opens.
+   * after: up to Vito 4.3, the entry of Vito's that ours follows.
    */
   function addEntry(kind, after, value) {
-    if (!after || !after.parentElement) return;
+    let item;
 
-    const list = after.parentElement;
-    let item = list.querySelector(`[${ITEM}="${kind}"]`);
-
-    if (!item) {
-      item = after.cloneNode(true);
-      item.setAttribute(ITEM, kind);
-      item.hidden = false;
-      const link = item.querySelector('a');
-      if (!link) return;
-      link.removeAttribute('data-state');
-      link.title = kind === 'main' ? 'Docker' : 'Docker containers of this server';
-      link.setAttribute('aria-label', kind === 'main' ? 'Docker overview' : 'Docker containers of this server');
-      // In the main navigation only the icon takes up room, as in Vito's own entries; the menu of a server has labels.
-      link.innerHTML = kind === 'main' ? `${ICON}<span data-label>Docker</span><span data-count></span>` : `${ICON}<span>Docker</span>`;
-      link.addEventListener('click', (event) => {
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
-        event.preventDefault();
-        event.stopPropagation();
-        open(link.dataset.opens);
-      });
-      after.after(item);
+    if (NATIVE) {
+      item = nativeItem(kind, value);
+    } else if (after && after.parentElement) {
+      item = after.parentElement.querySelector(`[${ITEM}="${kind}"]`) || createItem(kind, after);
     }
+    if (!item || !item.parentElement) return;
 
     // Only real changes are written: this runs after every change to the page, and writing would be one.
+    const list = item.parentElement;
     const link = item.querySelector('a');
     if (!link) return;
     const active = String(opened() === value);
     if (link.dataset.opens !== value) link.dataset.opens = value;
-    if (link.getAttribute('href') !== withParam(value)) link.setAttribute('href', withParam(value));
+    // Vito's own entry keeps its address: it is where the link leads when this script is not there.
+    if (!NATIVE && link.getAttribute('href') !== withParam(value)) link.setAttribute('href', withParam(value));
     if (link.dataset.active !== active) link.dataset.active = active;
 
     const count = item.querySelector('[data-count]');
@@ -138,10 +191,10 @@ html.${OPEN} main[data-slot="sidebar-inset"] > :not(header):not(#${HOST}) { disp
   }
 
   function addEntries() {
-    addEntry('main', entry('/sites'), ALL);
+    addEntry('main', NATIVE ? null : entry('/sites'), ALL);
 
     const server = currentServer();
-    if (server) addEntry('server', entry(`/servers/${server}/services`), server);
+    if (server) addEntry('server', NATIVE ? null : entry(`/servers/${server}/services`), server);
   }
 
   function open(value) {
@@ -201,7 +254,7 @@ html.${OPEN} main[data-slot="sidebar-inset"] > :not(header):not(#${HOST}) { disp
       scheduled = false;
       try {
         render();
-        if (entry('/sites')) loadSummary();
+        if (NATIVE ? nativeEntry(ALL) : entry('/sites')) loadSummary();
       } catch {
         // Vito's markup is not what this script expects. It stays out of the way.
       }

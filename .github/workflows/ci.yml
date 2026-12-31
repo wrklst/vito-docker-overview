@@ -20,8 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # A tagged release, as installed on production instances.
+          # Tagged releases, as installed on production instances.
           - vito-ref: "4.3.0"
+            experimental: false
+          - vito-ref: "4.4.0"
             experimental: false
           # The moving release branch: early warning for upstream changes.
           - vito-ref: "4.x"

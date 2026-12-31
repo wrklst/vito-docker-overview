@@ -5,6 +5,7 @@ use App\Http\Middleware\HandleInertiaRequests;
 use App\Models\Project;
 use App\Models\Server;
 use App\Models\User;
+use App\Plugins\RegisterNavigationItem;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Console\CheckCommand;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Database\SchemaManager;
 use App\Vito\Plugins\Wrklst\VitoDockerOverview\Http\Middleware\InjectNavigation;
@@ -314,6 +315,33 @@ test('in-app navigations, api answers and the overview itself are left untouched
     $inertia = $this->withHeaders(['X-Inertia' => 'true', 'X-Inertia-Version' => app(HandleInertiaRequests::class)->version(request())])->get('/servers');
 
     expect($inertia->getContent())->not->toContain(InjectNavigation::MARKER);
+});
+
+test('from vito 4.4 on the entries are in vito\'s own navigation, and the script only adds to them', function (): void {
+    $page = $this->get('/servers')->assertOk()->assertSee('data-page="/'.Urls::PREFIX.'"', false);
+
+    if (! Plugin::hasNativeNavigation()) {
+        $page->assertDontSee('data-native', false);
+
+        return;
+    }
+
+    $page->assertSee('data-native', false);
+    $items = RegisterNavigationItem::get();
+    expect($items['docker-overview'])->toMatchArray(['label' => 'Docker', 'url' => '/'.Urls::PREFIX, 'icon' => 'container', 'order' => 170, 'location' => 'main'])
+        ->and($items['docker-overview-server'])->toMatchArray(['label' => 'Docker', 'url' => '/'.Urls::PREFIX.'?server={server}', 'icon' => 'container', 'order' => 560, 'location' => 'server']);
+
+    // The address of the server's entry opens the overview of that server.
+    $this->get(str_replace('{server}', (string) $this->server->id, $items['docker-overview-server']['url']))->assertOk();
+
+    // Started again, it neither fails nor adds more entries.
+    (new Plugin)->boot();
+    expect(array_keys(RegisterNavigationItem::get()))->toBe(['docker-overview', 'docker-overview-server']);
+
+    // Switched off, there are none.
+    config([RegisterNavigationItem::CONFIG_KEY => [], 'docker-overview.vito_navigation' => false]);
+    (new Plugin)->boot();
+    expect(RegisterNavigationItem::get())->toBe([]);
 });
 
 test('the navigation script can be switched off', function (): void {

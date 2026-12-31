@@ -21,6 +21,9 @@ use Illuminate\Support\Facades\Route;
 
 class Plugin extends AbstractPlugin
 {
+    /** Vito from 4.4 on. */
+    private const string NAVIGATION_ITEM = 'App\\Plugins\\RegisterNavigationItem';
+
     public const string VIEW_NAMESPACE = 'vito-docker-overview';
 
     public const string FEATURE = 'docker-overview';
@@ -37,6 +40,7 @@ class Plugin extends AbstractPlugin
         RegisterCommand::make(CheckCommand::class)->register();
 
         $this->registerRoutes();
+        $this->registerNavigation();
         $this->registerFeatures();
         $this->registerSchedule();
 
@@ -57,6 +61,36 @@ class Plugin extends AbstractPlugin
     public function uninstall(): void
     {
         app(SchemaManager::class)->uninstall();
+    }
+
+    /**
+     * Whether Vito lists plugin entries in its own navigation (from 4.4 on). Up to 4.3 the navigation script adds the
+     * entries itself.
+     */
+    public static function hasNativeNavigation(): bool
+    {
+        return class_exists(self::NAVIGATION_ITEM);
+    }
+
+    /**
+     * The entries "Docker" in Vito's main navigation (after "Sites") and in the menu of a server (after "Services"). They lead to the overview's own page; the navigation script adds the plugin's icon and the number and opens the overview inside Vito's layout instead.
+     */
+    private function registerNavigation(): void
+    {
+        if (! self::hasNativeNavigation() || ! config('docker-overview.vito_navigation', true)) {
+            return;
+        }
+
+        $item = self::NAVIGATION_ITEM;
+        // Vito starts its plugins anew with an empty list, but a plugin that is started twice must not fail.
+        $registered = $item::get();
+
+        if (! array_key_exists('docker-overview', $registered)) {
+            $item::make('docker-overview')->label('Docker')->url('/'.Urls::PREFIX)->icon('container')->order(170)->register();
+        }
+        if (! array_key_exists('docker-overview-server', $registered)) {
+            $item::make('docker-overview-server')->label('Docker')->url('/'.Urls::PREFIX.'?server={server}')->icon('container')->order(560)->server()->register();
+        }
     }
 
     private function registerRoutes(): void

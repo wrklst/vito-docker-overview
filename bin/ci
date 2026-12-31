@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REF="${VITO_REF:-4.3.0}"
+REF="${VITO_REF:-4.4.0}"
 VITO="${VITO_PATH:-$ROOT/.vito/$REF}"
 PLUGIN_PATH="app/Vito/Plugins/Wrklst/VitoDockerOverview"
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- Vito 4.4: the entries "Docker" in the main navigation and in the menu of a server are Vito's own navigation
+  entries; the plugin no longer builds them from Vito's markup. They keep the Docker icon and the number and still
+  open the overview inside Vito's layout. Up to Vito 4.3 nothing changes.
+- Tested against Vito 4.3.0, 4.4.0 and the 4.x branch.
+
 ## 0.4.0
 
 - **The page was redone.** One card per compose project, one line per service: name, version, state, and buttons for
